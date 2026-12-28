@@ -3,28 +3,49 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <Speech/Speech.h>
+#import <math.h>
 
 typedef NS_ENUM(NSInteger, SrutiMode) {
     SrutiModeAssistant = 0, // 智能對話・語音指令
-    SrutiModeDictate   = 1  // Typeless 聽寫去口癖潤飾
+    SrutiModeDictate   = 1, // Typeless 聽寫去口癖潤飾
+    SrutiModeSpeakEdit = 2  // 選中文字語音改寫
 };
 
 static NSString *SrutiModeDisplayName(SrutiMode mode) {
-    return mode == SrutiModeDictate ? @"Typeless 聽寫" : @"智能對話・指令";
+    switch (mode) {
+        case SrutiModeDictate:   return @"Typeless 聽寫";
+        case SrutiModeSpeakEdit: return @"選字語音改寫";
+        default:                 return @"智能對話・指令";
+    }
 }
+
+static NSString *const kSrutiVoiceCloneSampleText =
+    @"你好，這是我的個人語音音色樣本。今天天氣晴朗，我正在測試本機離線語音助手的自然發音與語調。";
 
 // MARK: - Config
 
 @interface SrutiConfig : NSObject
 + (instancetype)shared;
 @property (nonatomic, readonly) NSString *ollamaBaseURL;
+@property (nonatomic, readonly) NSString *voiceServerBaseURL;
 @property (nonatomic, copy) NSString *modelName;
 @property (nonatomic, assign) SrutiMode mode;
 @property (nonatomic, copy) NSString *localeIdentifier;
 @property (nonatomic, assign) BOOL speakReplies;
 @property (nonatomic, assign) BOOL autoPaste;
+@property (nonatomic, assign) BOOL restoreClipboard;
 @property (nonatomic, assign) BOOL enableThinking;
+@property (nonatomic, assign) NSTimeInterval silenceTimeout; // 0 = manual stop
+@property (nonatomic, copy) NSString *voiceIdentifier;       // @"" = auto best
+@property (nonatomic, assign) float speechRateMultiplier;    // 0.85 - 1.25
+@property (nonatomic, assign) BOOL useLocalVoiceClone;
 @property (nonatomic, readonly) NSURL *obsidianInboxURL;
+@property (nonatomic, readonly) NSURL *configDirURL;
+@property (nonatomic, readonly) NSURL *dictionaryFileURL;
+@property (nonatomic, readonly) NSURL *historyFileURL;
+@property (nonatomic, readonly) NSURL *voiceCloneDirURL;
+@property (nonatomic, readonly) NSURL *voiceCloneWavURL;
+@property (nonatomic, readonly) NSURL *voiceCloneTextURL;
 @end
 
 @implementation SrutiConfig
@@ -41,6 +62,17 @@ static NSString *SrutiModeDisplayName(SrutiMode mode) {
     }
     return @"http://127.0.0.1:11434";
 }
+- (NSString *)voiceServerBaseURL {
+    NSString *env = NSProcessInfo.processInfo.environment[@"SRUTI_VOICE_URL"];
+    if (env.length > 0) {
+        return [env stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+    }
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"sruti.voiceServerURL"];
+    if (saved.length > 0) {
+        return [saved stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+    }
+    return @"http://127.0.0.1:11435";
+}
 - (NSString *)modelName {
     return [NSUserDefaults.standardUserDefaults stringForKey:@"sruti.model"] ?: @"gemma4:e2b-it-q4_K_M";
 }
@@ -48,7 +80,8 @@ static NSString *SrutiModeDisplayName(SrutiMode mode) {
     [NSUserDefaults.standardUserDefaults setObject:modelName forKey:@"sruti.model"];
 }
 - (SrutiMode)mode {
-    return (SrutiMode)[NSUserDefaults.standardUserDefaults integerForKey:@"sruti.mode"];
+    NSInteger m = [NSUserDefaults.standardUserDefaults integerForKey:@"sruti.mode"];
+    return (m == SrutiModeDictate) ? SrutiModeDictate : SrutiModeAssistant;
 }
 - (void)setMode:(SrutiMode)mode {
     [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"sruti.mode"];
@@ -73,11 +106,63 @@ static NSString *SrutiModeDisplayName(SrutiMode mode) {
 - (void)setAutoPaste:(BOOL)autoPaste {
     [NSUserDefaults.standardUserDefaults setBool:autoPaste forKey:@"sruti.autoPaste"];
 }
+- (BOOL)restoreClipboard {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.restoreClipboard"];
+    return v ? [v boolValue] : YES;
+}
+- (void)setRestoreClipboard:(BOOL)restoreClipboard {
+    [NSUserDefaults.standardUserDefaults setBool:restoreClipboard forKey:@"sruti.restoreClipboard"];
+}
 - (BOOL)enableThinking {
     return [NSUserDefaults.standardUserDefaults boolForKey:@"sruti.enableThinking"];
 }
 - (void)setEnableThinking:(BOOL)enableThinking {
     [NSUserDefaults.standardUserDefaults setBool:enableThinking forKey:@"sruti.enableThinking"];
+}
+- (NSTimeInterval)silenceTimeout {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.silenceTimeout"];
+    return v ? [v doubleValue] : 2.2;
+}
+- (void)setSilenceTimeout:(NSTimeInterval)silenceTimeout {
+    [NSUserDefaults.standardUserDefaults setDouble:silenceTimeout forKey:@"sruti.silenceTimeout"];
+}
+- (NSString *)voiceIdentifier {
+    return [NSUserDefaults.standardUserDefaults stringForKey:@"sruti.voiceId"] ?: @"";
+}
+- (void)setVoiceIdentifier:(NSString *)voiceIdentifier {
+    [NSUserDefaults.standardUserDefaults setObject:(voiceIdentifier ?: @"") forKey:@"sruti.voiceId"];
+}
+- (float)speechRateMultiplier {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.speechRate"];
+    float r = v ? [v floatValue] : 1.04f;
+    return (r < 0.7f || r > 1.5f) ? 1.04f : r;
+}
+- (void)setSpeechRateMultiplier:(float)speechRateMultiplier {
+    [NSUserDefaults.standardUserDefaults setFloat:speechRateMultiplier forKey:@"sruti.speechRate"];
+}
+- (BOOL)useLocalVoiceClone {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"sruti.useLocalVoiceClone"];
+}
+- (void)setUseLocalVoiceClone:(BOOL)useLocalVoiceClone {
+    [NSUserDefaults.standardUserDefaults setBool:useLocalVoiceClone forKey:@"sruti.useLocalVoiceClone"];
+}
+- (NSURL *)configDirURL {
+    return [NSFileManager.defaultManager.homeDirectoryForCurrentUser URLByAppendingPathComponent:@".config/sruti" isDirectory:YES];
+}
+- (NSURL *)dictionaryFileURL {
+    return [self.configDirURL URLByAppendingPathComponent:@"dictionary.json"];
+}
+- (NSURL *)historyFileURL {
+    return [self.configDirURL URLByAppendingPathComponent:@"history.json"];
+}
+- (NSURL *)voiceCloneDirURL {
+    return [self.configDirURL URLByAppendingPathComponent:@"voice_clone" isDirectory:YES];
+}
+- (NSURL *)voiceCloneWavURL {
+    return [self.voiceCloneDirURL URLByAppendingPathComponent:@"ref.wav"];
+}
+- (NSURL *)voiceCloneTextURL {
+    return [self.voiceCloneDirURL URLByAppendingPathComponent:@"ref.txt"];
 }
 - (NSURL *)obsidianInboxURL {
     NSURL *home = NSFileManager.defaultManager.homeDirectoryForCurrentUser;
@@ -107,6 +192,286 @@ static NSString *SrutiModeDisplayName(SrutiMode mode) {
 }
 @end
 
+// MARK: - Personal Dictionary, Voice Snippets & Dictation History Store
+
+@interface SrutiPersonalStore : NSObject
++ (instancetype)shared;
+- (void)ensureDefaultDictionaryExists;
+- (NSArray<NSString *> *)vocabularyTerms;
+- (NSDictionary<NSString *, NSString *> *)replacements;
+- (NSDictionary<NSString *, NSString *> *)snippets;
+- (NSString *)matchSnippetForSpokenText:(NSString *)spokenText;
+- (NSString *)applyReplacementsToText:(NSString *)text;
+- (NSString *)vocabularyPromptInstruction;
+- (NSArray<NSDictionary *> *)recentHistory;
+- (void)recordHistoryText:(NSString *)text mode:(NSString *)modeName app:(NSString *)appName;
+- (void)clearHistory;
+@end
+
+@implementation SrutiPersonalStore
++ (instancetype)shared {
+    static SrutiPersonalStore *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [[SrutiPersonalStore alloc] init];
+        [inst ensureDefaultDictionaryExists];
+    });
+    return inst;
+}
+
+- (void)ensureDefaultDictionaryExists {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    [NSFileManager.defaultManager createDirectoryAtURL:cfg.configDirURL withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![NSFileManager.defaultManager fileExistsAtPath:cfg.dictionaryFileURL.path]) {
+        NSDictionary *defaults = @{
+            @"vocabulary": @[
+                @"Śruti", @"Vyutpatti", @"Prakriyā", @"LipiTeX",
+                @"Obsidian", @"BibTeX", @"LaTeX", @"Gemma 4",
+                @"西夏文", @"梵文", @"古典藏文", @"語文學", @"般若波羅蜜"
+            ],
+            @"replacements": @{
+                @"比布泰克斯": @"BibTeX",
+                @"拉泰克": @"LaTeX",
+                @"奧布西迪安": @"Obsidian"
+            },
+            @"snippets": @{
+                @"插入讀書筆記模板": @"## 一句話總結\n\n## 核心論點\n- \n\n## 延伸問題\n- ",
+                @"插入會議紀要模板": @"## 會議重點\n- \n\n## 待辦事項\n- [ ] "
+            }
+        };
+        NSData *data = [NSJSONSerialization dataWithJSONObject:defaults options:NSJSONWritingPrettyPrinted error:nil];
+        if (data) [data writeToURL:cfg.dictionaryFileURL atomically:YES];
+    }
+}
+
+- (NSDictionary *)loadDictJSON {
+    NSData *data = [NSData dataWithContentsOfURL:SrutiConfig.shared.dictionaryFileURL];
+    if (!data) return @{};
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? obj : @{};
+}
+
+- (NSArray<NSString *> *)vocabularyTerms {
+    id arr = [self loadDictJSON][@"vocabulary"];
+    if (![arr isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (id item in (NSArray *)arr) {
+        if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+            [out addObject:item];
+        }
+    }
+    return out;
+}
+
+- (NSDictionary<NSString *, NSString *> *)replacements {
+    id d = [self loadDictJSON][@"replacements"];
+    return [d isKindOfClass:[NSDictionary class]] ? d : @{};
+}
+
+- (NSDictionary<NSString *, NSString *> *)snippets {
+    id d = [self loadDictJSON][@"snippets"];
+    return [d isKindOfClass:[NSDictionary class]] ? d : @{};
+}
+
+- (NSString *)normalizedTrigger:(NSString *)raw {
+    NSCharacterSet *strip = [NSCharacterSet characterSetWithCharactersInString:@" \t\n\r。，！？、.,!?:;「」『』\"'"];
+    return [[raw stringByTrimmingCharactersInSet:strip] lowercaseString] ?: @"";
+}
+
+- (NSString *)matchSnippetForSpokenText:(NSString *)spokenText {
+    NSString *norm = [self normalizedTrigger:spokenText];
+    if (norm.length == 0) return nil;
+    NSDictionary<NSString *, NSString *> *snips = [self snippets];
+    for (NSString *k in snips) {
+        if (![k isKindOfClass:[NSString class]]) continue;
+        NSString *val = snips[k];
+        if (![val isKindOfClass:[NSString class]]) continue;
+        if ([norm isEqualToString:[self normalizedTrigger:k]]) {
+            return val;
+        }
+    }
+    return nil;
+}
+
+- (NSString *)applyReplacementsToText:(NSString *)text {
+    if (text.length == 0) return text;
+    NSString *result = text;
+    NSDictionary<NSString *, NSString *> *reps = [self replacements];
+    for (NSString *src in reps) {
+        NSString *dst = reps[src];
+        if ([src isKindOfClass:[NSString class]] && [dst isKindOfClass:[NSString class]] && src.length > 0) {
+            result = [result stringByReplacingOccurrencesOfString:src withString:dst options:NSCaseInsensitiveSearch range:NSMakeRange(0, result.length)];
+        }
+    }
+    return result;
+}
+
+- (NSString *)vocabularyPromptInstruction {
+    NSArray<NSString *> *terms = [self vocabularyTerms];
+    if (terms.count == 0) return @"";
+    NSArray<NSString *> *capped = terms.count > 60 ? [terms subarrayWithRange:NSMakeRange(0, 60)] : terms;
+    return [NSString stringWithFormat:@"\n個人詞典（若語音中出現諧音或相關詞，請優先使用以下正確拼寫）：%@", [capped componentsJoinedByString:@"、"]];
+}
+
+- (NSArray<NSDictionary *> *)recentHistory {
+    NSData *data = [NSData dataWithContentsOfURL:SrutiConfig.shared.historyFileURL];
+    if (!data) return @[];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:[NSArray class]] ? obj : @[];
+}
+
+- (void)recordHistoryText:(NSString *)text mode:(NSString *)modeName app:(NSString *)appName {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) return;
+    NSMutableArray<NSDictionary *> *items = [[self recentHistory] mutableCopy];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm";
+    NSDictionary *entry = @{
+        @"time": [df stringFromDate:[NSDate date]],
+        @"mode": modeName ?: @"聽寫",
+        @"app": appName ?: @"",
+        @"text": trimmed
+    };
+    [items insertObject:entry atIndex:0];
+    if (items.count > 15) {
+        [items removeObjectsInRange:NSMakeRange(15, items.count - 15)];
+    }
+    [NSFileManager.defaultManager createDirectoryAtURL:SrutiConfig.shared.configDirURL withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:items options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) [data writeToURL:SrutiConfig.shared.historyFileURL atomically:YES];
+}
+
+- (void)clearHistory {
+    [NSFileManager.defaultManager removeItemAtURL:SrutiConfig.shared.historyFileURL error:nil];
+}
+@end
+
+// MARK: - App Context, Selection Capture & Clipboard Preservation
+
+@interface SrutiAppContext : NSObject
+@property (nonatomic, copy) NSString *appName;
+@property (nonatomic, copy) NSString *bundleId;
+@property (nonatomic, copy) NSString *category;      // email | chat | code | academic | general
+@property (nonatomic, copy) NSString *displayLabel;  // e.g. "Obsidian · 學術模式"
+@property (nonatomic, copy) NSString *tonePrompt;
++ (instancetype)captureFrontmostExcludingSelf;
+@end
+
+@implementation SrutiAppContext
++ (instancetype)captureFrontmostExcludingSelf {
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (app && [app.bundleIdentifier isEqualToString:@"com.vyutpatti.sruti"]) {
+        return nil;
+    }
+    SrutiAppContext *ctx = [[SrutiAppContext alloc] init];
+    ctx.appName = app.localizedName ?: @"一般視窗";
+    ctx.bundleId = (app.bundleIdentifier ?: @"").lowercaseString;
+    NSString *lowName = ctx.appName.lowercaseString;
+
+    BOOL isEmail = [ctx.bundleId containsString:@"mail"] || [ctx.bundleId containsString:@"outlook"] ||
+                   [ctx.bundleId containsString:@"spark"] || [ctx.bundleId containsString:@"thunderbird"] ||
+                   [lowName containsString:@"mail"];
+    BOOL isChat = [ctx.bundleId containsString:@"wechat"] || [ctx.bundleId containsString:@"xinweave"] ||
+                  [ctx.bundleId containsString:@"whatsapp"] || [ctx.bundleId containsString:@"mobilesms"] ||
+                  [ctx.bundleId containsString:@"slack"] || [ctx.bundleId containsString:@"telegram"] ||
+                  [ctx.bundleId containsString:@"discord"] || [ctx.bundleId containsString:@"line"] ||
+                  [ctx.bundleId containsString:@"lark"] || [ctx.bundleId containsString:@"feishu"];
+    BOOL isCode = [ctx.bundleId containsString:@"vscode"] || [ctx.bundleId containsString:@"cursor"] ||
+                  [ctx.bundleId containsString:@"xcode"] || [ctx.bundleId containsString:@"terminal"] ||
+                  [ctx.bundleId containsString:@"iterm"] || [ctx.bundleId containsString:@"warp"] ||
+                  [ctx.bundleId containsString:@"jetbrains"] || [ctx.bundleId containsString:@"antigravity"];
+    BOOL isAcademic = [ctx.bundleId containsString:@"obsidian"] || [ctx.bundleId containsString:@"word"] ||
+                      [ctx.bundleId containsString:@"pages"] || [ctx.bundleId containsString:@"notion"] ||
+                      [ctx.bundleId containsString:@"zotero"] || [ctx.bundleId containsString:@"tex"] ||
+                      [lowName containsString:@"lipitex"] || [lowName containsString:@"vyutpatti"] ||
+                      [lowName containsString:@"overleaf"] || [lowName containsString:@"scrivener"];
+
+    if (isEmail) {
+        ctx.category = @"email";
+        ctx.displayLabel = [NSString stringWithFormat:@"%@ · 郵件", ctx.appName];
+        ctx.tonePrompt = @"目前使用場景為「電子郵件」。請整理為禮貌、得體、分段清晰的郵件文字；若有問候語或結尾致意請自然換行排版。";
+    } else if (isChat) {
+        ctx.category = @"chat";
+        ctx.displayLabel = [NSString stringWithFormat:@"%@ · 聊天", ctx.appName];
+        ctx.tonePrompt = @"目前使用場景為「即時通訊聊天」。請保持自然親切、簡潔流暢的現代口語書面表達，不要過於官僚生硬，短句結尾不必強加過多嚴肅標點。";
+    } else if (isCode) {
+        ctx.category = @"code";
+        ctx.displayLabel = [NSString stringWithFormat:@"%@ · 開發", ctx.appName];
+        ctx.tonePrompt = @"目前使用場景為「程式開發／終端機」。請保持精煉精確的技術敘述，保留英文變數名、指令、檔名與反引號格式。";
+    } else if (isAcademic) {
+        ctx.category = @"academic";
+        ctx.displayLabel = [NSString stringWithFormat:@"%@ · 學術", ctx.appName];
+        ctx.tonePrompt = @"目前使用場景為「學術寫作／筆記」。請整理為曉暢明白、邏輯清晰的現代學術書面語（保留專有名詞與變音符號，絕不造古董文言腔）；若口述列舉多點（如第一、第二）請自動整理成條列清單。";
+    } else {
+        ctx.category = @"general";
+        ctx.displayLabel = [NSString stringWithFormat:@"%@ · 通用", ctx.appName];
+        ctx.tonePrompt = @"請整理為自然流暢、標點準確的現代書面語；若口述列舉多項要點，請自動排版為清晰條列。";
+    }
+    return ctx;
+}
+@end
+
+static NSArray<NSDictionary<NSPasteboardType, NSData *> *> *SrutiSnapshotPasteboard(void) {
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    NSMutableArray *snapshot = [NSMutableArray array];
+    for (NSPasteboardItem *item in pb.pasteboardItems) {
+        NSMutableDictionary<NSPasteboardType, NSData *> *dict = [NSMutableDictionary dictionary];
+        for (NSPasteboardType t in item.types) {
+            NSData *d = [item dataForType:t];
+            if (d) dict[t] = d;
+        }
+        if (dict.count > 0) [snapshot addObject:dict];
+    }
+    return snapshot;
+}
+
+static void SrutiRestorePasteboard(NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot, NSInteger expectedChangeCount) {
+    if (snapshot.count == 0) return;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    if (pb.changeCount != expectedChangeCount) return; // User copied something else in the meantime
+    [pb clearContents];
+    NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray array];
+    for (NSDictionary<NSPasteboardType, NSData *> *dict in snapshot) {
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        for (NSPasteboardType t in dict) {
+            [item setData:dict[t] forType:t];
+        }
+        [items addObject:item];
+    }
+    [pb writeObjects:items];
+}
+
+static void SrutiPostCmdKey(CGKeyCode keyCode) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef down = CGEventCreateKeyboardEvent(src, keyCode, true);
+    CGEventSetFlags(down, kCGEventFlagMaskCommand);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, keyCode, false);
+    CGEventSetFlags(up, kCGEventFlagMaskCommand);
+    CGEventPost(kCGHIDEventTap, down);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(down);
+    CFRelease(up);
+    if (src) CFRelease(src);
+}
+
+static NSString *SrutiTryReadAXSelectedText(void) {
+    if (!AXIsProcessTrusted()) return nil;
+    AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+    AXUIElementRef focused = NULL;
+    AXError err = AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, (CFTypeRef *)&focused);
+    CFRelease(sysWide);
+    if (err != kAXErrorSuccess || !focused) return nil;
+    CFTypeRef selRef = NULL;
+    err = AXUIElementCopyAttributeValue(focused, kAXSelectedTextAttribute, &selRef);
+    CFRelease(focused);
+    if (err == kAXErrorSuccess && selRef && CFGetTypeID(selRef) == CFStringGetTypeID()) {
+        NSString *txt = [(__bridge_transfer NSString *)selRef stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        return txt.length > 0 ? txt : nil;
+    }
+    if (selRef) CFRelease(selRef);
+    return nil;
+}
+
 // MARK: - Carbon Global HotKey Manager
 
 @interface SrutiHotKeyManager : NSObject
@@ -129,38 +494,48 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 @implementation SrutiHotKeyManager {
     EventHandlerRef _handlerRef;
-    EventHotKeyRef _refs[3];
+    EventHotKeyRef _refs[4];
 }
 - (void)registerHotKeys {
     EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
     InstallApplicationEventHandler(&SrutiHotKeyCallback, 1, &spec, (__bridge void *)self, &_handlerRef);
     OSType sig = 'SRUT';
-    EventHotKeyID id1 = { sig, 1 }; // Option + Space
-    EventHotKeyID id2 = { sig, 2 }; // Option + Shift + Space
-    EventHotKeyID id3 = { sig, 3 }; // Option + Command + Space
+    EventHotKeyID id1 = { sig, 1 }; // Option + Space (Voice Assistant / Default)
+    EventHotKeyID id2 = { sig, 2 }; // Option + Shift + Space (Typeless Dictation)
+    EventHotKeyID id3 = { sig, 3 }; // Option + Command + Space (Toggle HUD)
+    EventHotKeyID id4 = { sig, 4 }; // Option + E (Speak-to-Edit Selected Text)
     RegisterEventHotKey(kVK_Space, optionKey, id1, GetApplicationEventTarget(), 0, &_refs[0]);
     RegisterEventHotKey(kVK_Space, optionKey | shiftKey, id2, GetApplicationEventTarget(), 0, &_refs[1]);
     RegisterEventHotKey(kVK_Space, optionKey | cmdKey, id3, GetApplicationEventTarget(), 0, &_refs[2]);
+    RegisterEventHotKey(kVK_ANSI_E, optionKey, id4, GetApplicationEventTarget(), 0, &_refs[3]);
 }
 - (void)dealloc {
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (_refs[i]) UnregisterEventHotKey(_refs[i]);
     }
     if (_handlerRef) RemoveEventHandler(_handlerRef);
 }
 @end
 
-// MARK: - Apple Speech Capture Controller
+// MARK: - Apple Speech Capture + Voice Clone Sample Recorder
 
 @interface SrutiSpeechController : NSObject
 @property (nonatomic, readonly) BOOL isListening;
+@property (nonatomic, readonly) BOOL isRecordingSample;
 @property (nonatomic, copy) void (^onPartial)(NSString *text);
 @property (nonatomic, copy) void (^onFinal)(NSString *text);
 @property (nonatomic, copy) void (^onError)(NSString *message);
+@property (nonatomic, copy) void (^onAudioLevel)(float level);
 - (void)requestPermissions:(void (^)(BOOL granted, NSString *errorMessage))completion;
-- (void)startListeningWithLocale:(NSString *)localeId autoStopOnSilence:(BOOL)autoStop;
+- (void)startListeningWithLocale:(NSString *)localeId
+               contextualStrings:(NSArray<NSString *> *)contextualStrings
+                  silenceTimeout:(NSTimeInterval)silenceTimeout;
 - (void)stopAndFinish;
 - (void)cancel;
+- (void)recordVoiceSampleToURL:(NSURL *)wavURL
+                      duration:(NSTimeInterval)seconds
+                    onProgress:(void (^)(NSTimeInterval remaining, float level))onProgress
+                    completion:(void (^)(BOOL ok, NSString *errorMessage))completion;
 @end
 
 @implementation SrutiSpeechController {
@@ -172,6 +547,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSString *_lastTranscript;
     BOOL _hasReceivedSpeech;
     BOOL _isListening;
+
+    AVAudioRecorder *_sampleRecorder;
+    NSTimer *_sampleTimer;
+    NSDate *_sampleEndDate;
+    BOOL _isRecordingSample;
 }
 - (instancetype)init {
     self = [super init];
@@ -182,6 +562,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     return self;
 }
 - (BOOL)isListening { return _isListening; }
+- (BOOL)isRecordingSample { return _isRecordingSample; }
 
 - (void)requestPermissions:(void (^)(BOOL, NSString *))completion {
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
@@ -200,7 +581,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }];
 }
 
-- (void)startListeningWithLocale:(NSString *)localeId autoStopOnSilence:(BOOL)autoStop {
+- (void)startListeningWithLocale:(NSString *)localeId
+               contextualStrings:(NSArray<NSString *> *)contextualStrings
+                  silenceTimeout:(NSTimeInterval)silenceTimeout {
     [self stopInternalEmitFinal:NO];
     _lastTranscript = @"";
     _hasReceivedSpeech = NO;
@@ -214,6 +597,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     _request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
     _request.shouldReportPartialResults = YES;
+    if (contextualStrings.count > 0) {
+        _request.contextualStrings = contextualStrings;
+    }
     if (@available(macOS 13.0, *)) {
         _request.addsPunctuation = YES;
     }
@@ -228,8 +614,22 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         (void)when;
         __strong typeof(weakSelf) s = weakSelf;
-        if (s && s->_request) {
-            [s->_request appendAudioPCMBuffer:buffer];
+        if (!s || !s->_request) return;
+        [s->_request appendAudioPCMBuffer:buffer];
+
+        if (buffer.floatChannelData && buffer.frameLength > 0) {
+            float *samples = buffer.floatChannelData[0];
+            float sumSq = 0.0f;
+            AVAudioFrameCount n = buffer.frameLength;
+            for (AVAudioFrameCount i = 0; i < n; i++) {
+                float v = samples[i];
+                sumSq += v * v;
+            }
+            float rms = sqrtf(sumSq / (float)n);
+            float norm = fminf(1.0f, fmaxf(0.0f, rms * 11.0f));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (s.onAudioLevel && s->_isListening) s.onAudioLevel(norm);
+            });
         }
     }];
 
@@ -254,7 +654,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                 s->_hasReceivedSpeech = YES;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (s.onPartial) s.onPartial(txt);
-                    if (autoStop) [s resetSilenceTimer:2.2];
+                    if (silenceTimeout > 0.2) [s resetSilenceTimer:silenceTimeout];
                 });
             }
             if (result.isFinal) {
@@ -291,6 +691,13 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 - (void)cancel {
     [self stopInternalEmitFinal:NO];
+    if (_isRecordingSample) {
+        [_sampleTimer invalidate];
+        _sampleTimer = nil;
+        [_sampleRecorder stop];
+        _sampleRecorder = nil;
+        _isRecordingSample = NO;
+    }
 }
 
 - (void)stopInternalEmitFinal:(BOOL)emit {
@@ -308,11 +715,65 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _request = nil;
     [_task cancel];
     _task = nil;
+    if (self.onAudioLevel) self.onAudioLevel(0.0f);
 
     if (wasListening && emit) {
         [[NSSound soundNamed:@"Pop"] play];
         if (self.onFinal) self.onFinal(captured);
     }
+}
+
+- (void)recordVoiceSampleToURL:(NSURL *)wavURL
+                      duration:(NSTimeInterval)seconds
+                    onProgress:(void (^)(NSTimeInterval, float))onProgress
+                    completion:(void (^)(BOOL, NSString *))completion {
+    [self cancel];
+    [NSFileManager.defaultManager createDirectoryAtURL:wavURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @24000.0,
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO
+    };
+    NSError *err = nil;
+    _sampleRecorder = [[AVAudioRecorder alloc] initWithURL:wavURL settings:settings error:&err];
+    if (!_sampleRecorder || err) {
+        if (completion) completion(NO, err.localizedDescription ?: @"無法初始化錄音器");
+        return;
+    }
+    _sampleRecorder.meteringEnabled = YES;
+    if (![_sampleRecorder record]) {
+        if (completion) completion(NO, @"無法開始錄音，請檢查麥克風權限。");
+        return;
+    }
+    _isRecordingSample = YES;
+    _sampleEndDate = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    [[NSSound soundNamed:@"Tink"] play];
+
+    __weak typeof(self) weakSelf = self;
+    _sampleTimer = [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES block:^(NSTimer *t) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s->_isRecordingSample) { [t invalidate]; return; }
+        [s->_sampleRecorder updateMeters];
+        float db = [s->_sampleRecorder averagePowerForChannel:0]; // -160 .. 0
+        float norm = fminf(1.0f, fmaxf(0.0f, (db + 50.0f) / 45.0f));
+        NSTimeInterval rem = [s->_sampleEndDate timeIntervalSinceNow];
+        if (rem <= 0) {
+            [t invalidate];
+            s->_sampleTimer = nil;
+            [s->_sampleRecorder stop];
+            s->_sampleRecorder = nil;
+            s->_isRecordingSample = NO;
+            [[NSSound soundNamed:@"Pop"] play];
+            if (onProgress) onProgress(0, 0);
+            if (completion) completion(YES, nil);
+        } else {
+            if (onProgress) onProgress(rem, norm);
+        }
+    }];
 }
 @end
 
@@ -448,17 +909,25 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 @end
 
-// MARK: - Voice Speaker
+// MARK: - Multi-Backend Voice Speaker (macOS Enhanced/Personal Voice + Local MLX Voice Clone)
 
-@interface SrutiSpeaker : NSObject <AVSpeechSynthesizerDelegate>
+@interface SrutiSpeaker : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate>
 @property (nonatomic, copy) void (^onStateChange)(BOOL speaking);
+@property (nonatomic, copy) void (^onNotice)(NSString *notice);
++ (NSArray<AVSpeechSynthesisVoice *> *)curatedVoices;
++ (BOOL)isPersonalVoice:(AVSpeechSynthesisVoice *)voice;
++ (NSString *)qualityBadgeForVoice:(AVSpeechSynthesisVoice *)voice;
+- (void)checkLocalVoiceServerHealth:(void (^)(BOOL ok, NSString *engineName))completion;
 - (void)speak:(NSString *)text;
 - (void)stop;
 @end
 
 @implementation SrutiSpeaker {
     AVSpeechSynthesizer *_synth;
+    AVAudioPlayer *_player;
+    NSURLSessionDataTask *_ttsTask;
 }
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -467,40 +936,269 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }
     return self;
 }
-- (void)speak:(NSString *)text {
-    [self stop];
-    if (text.length == 0) return;
+
++ (BOOL)isPersonalVoice:(AVSpeechSynthesisVoice *)voice {
+    if (@available(macOS 14.0, *)) {
+        return (voice.voiceTraits & AVSpeechSynthesisVoiceTraitIsPersonalVoice) != 0;
+    }
+    return NO;
+}
+
++ (NSString *)qualityBadgeForVoice:(AVSpeechSynthesisVoice *)voice {
+    if ([self isPersonalVoice:voice]) return @"個人聲音";
+    if (voice.quality == AVSpeechSynthesisVoiceQualityPremium) return @"高階神經";
+    if (voice.quality == AVSpeechSynthesisVoiceQualityEnhanced) return @"增強音質";
+    return @"";
+}
+
++ (NSArray<AVSpeechSynthesisVoice *> *)curatedVoices {
+    NSArray<NSString *> *wantedLangs = @[@"zh-TW", @"zh-CN", @"zh-HK", @"en-US", @"de-DE"];
+    NSMutableArray<AVSpeechSynthesisVoice *> *list = [NSMutableArray array];
+    for (AVSpeechSynthesisVoice *v in [AVSpeechSynthesisVoice speechVoices]) {
+        BOOL personal = [self isPersonalVoice:v];
+        if (!personal && ![wantedLangs containsObject:v.language]) continue;
+        // Skip novelty macOS sound-effect voices
+        if (!personal && v.quality == AVSpeechSynthesisVoiceQualityDefault) {
+            NSString *n = v.name.lowercaseString;
+            if ([n containsString:@"albert"] || [n containsString:@"bad news"] || [n containsString:@"bahh"] ||
+                [n containsString:@"bells"] || [n containsString:@"boing"] || [n containsString:@"bubbles"] ||
+                [n containsString:@"cellos"] || [n containsString:@"wobble"] || [n containsString:@"good news"] ||
+                [n containsString:@"jester"] || [n containsString:@"organ"] || [n containsString:@"superstar"] ||
+                [n containsString:@"trinoids"] || [n containsString:@"whisper"] || [n containsString:@"zarvox"] ||
+                [n containsString:@"eddy"] || [n containsString:@"flo"] || [n containsString:@"grandma"] ||
+                [n containsString:@"grandpa"] || [n containsString:@"reed"] || [n containsString:@"rocko"] ||
+                [n containsString:@"sandy"] || [n containsString:@"shelley"]) {
+                continue;
+            }
+        }
+        [list addObject:v];
+    }
+    [list sortUsingComparator:^NSComparisonResult(AVSpeechSynthesisVoice *a, AVSpeechSynthesisVoice *b) {
+        BOOL pa = [self isPersonalVoice:a], pb = [self isPersonalVoice:b];
+        if (pa != pb) return pa ? NSOrderedAscending : NSOrderedDescending;
+        if (a.quality != b.quality) return a.quality > b.quality ? NSOrderedAscending : NSOrderedDescending;
+        NSComparisonResult lc = [a.language compare:b.language];
+        if (lc != NSOrderedSame) return lc;
+        return [a.name compare:b.name];
+    }];
+    return list;
+}
+
+- (void)checkLocalVoiceServerHealth:(void (^)(BOOL, NSString *))completion {
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/health", SrutiConfig.shared.voiceServerBaseURL]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:1.5];
+    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
+        if (err || !data || http.statusCode != 200) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, nil); });
+            return;
+        }
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *engine = ([obj isKindOfClass:[NSDictionary class]] && [obj[@"engine"] isKindOfClass:[NSString class]]) ? obj[@"engine"] : @"MLX Voice Clone";
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, engine); });
+    }] resume];
+}
+
+- (NSString *)cleanTextForSpeech:(NSString *)text {
+    if (text.length == 0) return @"";
     NSRegularExpression *codeRe = [NSRegularExpression regularExpressionWithPattern:@"```[\\s\\S]*?```" options:0 error:nil];
     NSString *s1 = [codeRe stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@"程式碼已顯示在畫面上。"];
     NSRegularExpression *mdRe = [NSRegularExpression regularExpressionWithPattern:@"[#*`_>]" options:0 error:nil];
-    NSString *cleaned = [[mdRe stringByReplacingMatchesInString:s1 options:0 range:NSMakeRange(0, s1.length) withTemplate:@""]
-                         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (cleaned.length == 0) return;
+    return [[mdRe stringByReplacingMatchesInString:s1 options:0 range:NSMakeRange(0, s1.length) withTemplate:@""]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
 
-    AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:cleaned];
+- (NSString *)detectLanguageCode:(NSString *)cleaned {
     NSUInteger cjk = 0;
     for (NSUInteger i = 0; i < cleaned.length; i++) {
         unichar c = [cleaned characterAtIndex:i];
         if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
     }
-    if (cjk > cleaned.length / 5) {
-        utt.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"zh-TW"] ?: [AVSpeechSynthesisVoice voiceWithLanguage:@"zh-CN"];
+    if (cjk > cleaned.length / 5) return @"zh";
+    NSString *loc = SrutiConfig.shared.localeIdentifier;
+    if ([loc hasPrefix:@"de"]) return @"de";
+    return @"en";
+}
+
+- (void)speak:(NSString *)text {
+    [self stop];
+    NSString *cleaned = [self cleanTextForSpeech:text];
+    if (cleaned.length == 0) return;
+
+    if (SrutiConfig.shared.useLocalVoiceClone) {
+        [self speakWithLocalCloneServer:cleaned];
     } else {
-        utt.voice = [AVSpeechSynthesisVoice voiceWithLanguage:SrutiConfig.shared.localeIdentifier] ?: [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+        [self speakWithSystemVoice:cleaned];
     }
-    utt.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04;
+}
+
+- (void)speakWithLocalCloneServer:(NSString *)cleaned {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v1/audio/speech", cfg.voiceServerBaseURL]];
+    NSMutableDictionary *payload = [@{
+        @"input": cleaned,
+        @"lang": [self detectLanguageCode:cleaned],
+        @"speed": @(cfg.speechRateMultiplier)
+    } mutableCopy];
+
+    if ([NSFileManager.defaultManager fileExistsAtPath:cfg.voiceCloneWavURL.path]) {
+        payload[@"ref_audio"] = cfg.voiceCloneWavURL.path;
+        NSString *refTxt = [NSString stringWithContentsOfURL:cfg.voiceCloneTextURL encoding:NSUTF8StringEncoding error:nil];
+        if (refTxt.length > 0) {
+            payload[@"ref_text"] = [refTxt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        }
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:45.0];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+
+    if (self.onStateChange) self.onStateChange(YES);
+    __weak typeof(self) ws = self;
+    _ttsTask = [NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err && err.code == NSURLErrorCancelled) return;
+            if (err || !data || data.length < 100 || http.statusCode != 200) {
+                if (s.onNotice) s.onNotice(@"本機克隆語音服務未啟動，已自動改用系統語音朗讀");
+                [s speakWithSystemVoice:cleaned];
+                return;
+            }
+            NSError *playErr = nil;
+            s->_player = [[AVAudioPlayer alloc] initWithData:data error:&playErr];
+            if (!s->_player || playErr) {
+                [s speakWithSystemVoice:cleaned];
+                return;
+            }
+            s->_player.delegate = s;
+            [s->_player prepareToPlay];
+            [s->_player play];
+        });
+    }];
+    [_ttsTask resume];
+}
+
+- (AVSpeechSynthesisVoice *)bestSystemVoiceForText:(NSString *)cleaned {
+    NSString *savedId = SrutiConfig.shared.voiceIdentifier;
+    if (savedId.length > 0) {
+        AVSpeechSynthesisVoice *picked = [AVSpeechSynthesisVoice voiceWithIdentifier:savedId];
+        if (picked) return picked;
+    }
+    NSString *lang = [self detectLanguageCode:cleaned];
+    NSArray<NSString *> *prefLangs = [lang isEqualToString:@"zh"]
+        ? @[SrutiConfig.shared.localeIdentifier, @"zh-TW", @"zh-CN"]
+        : @[SrutiConfig.shared.localeIdentifier, @"en-US", @"de-DE"];
+
+    AVSpeechSynthesisVoice *best = nil;
+    NSInteger bestScore = -1;
+    for (AVSpeechSynthesisVoice *v in [SrutiSpeaker curatedVoices]) {
+        BOOL match = NO;
+        for (NSString *pl in prefLangs) {
+            if ([v.language isEqualToString:pl]) { match = YES; break; }
+        }
+        if (!match) continue;
+        NSInteger score = 0;
+        if (v.quality == AVSpeechSynthesisVoiceQualityPremium) score += 300;
+        else if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) score += 200;
+        if ([v.language isEqualToString:prefLangs[0]]) score += 20;
+        if ([v.name.lowercaseString containsString:@"siri"]) score += 15;
+        if (score > bestScore) { bestScore = score; best = v; }
+    }
+    if (best) return best;
+    return [lang isEqualToString:@"zh"]
+        ? ([AVSpeechSynthesisVoice voiceWithLanguage:@"zh-TW"] ?: [AVSpeechSynthesisVoice voiceWithLanguage:@"zh-CN"])
+        : ([AVSpeechSynthesisVoice voiceWithLanguage:SrutiConfig.shared.localeIdentifier] ?: [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"]);
+}
+
+- (void)speakWithSystemVoice:(NSString *)cleaned {
+    AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:cleaned];
+    utt.voice = [self bestSystemVoiceForText:cleaned];
+    float rate = AVSpeechUtteranceDefaultSpeechRate * SrutiConfig.shared.speechRateMultiplier;
+    utt.rate = fminf(AVSpeechUtteranceMaximumSpeechRate, fmaxf(AVSpeechUtteranceMinimumSpeechRate, rate));
     if (self.onStateChange) self.onStateChange(YES);
     [_synth speakUtterance:utt];
 }
+
 - (void)stop {
+    [_ttsTask cancel];
+    _ttsTask = nil;
+    if (_player.isPlaying) [_player stop];
+    _player = nil;
     if (_synth.isSpeaking) [_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     if (self.onStateChange) self.onStateChange(NO);
 }
+
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer; (void)utterance;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.onStateChange) self.onStateChange(NO);
     });
+}
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+    (void)player; (void)flag;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_player = nil;
+        if (self.onStateChange) self.onStateChange(NO);
+    });
+}
+@end
+
+// MARK: - Live Obsidian-and-Gold Audio Waveform Visualizer
+
+@interface SrutiWaveformView : NSView
+@property (nonatomic, assign) float level;
+@property (nonatomic, assign) BOOL active;
+@end
+
+@implementation SrutiWaveformView {
+    float _bars[12];
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        for (int i = 0; i < 12; i++) _bars[i] = 0.12f;
+    }
+    return self;
+}
+- (void)setLevel:(float)level {
+    _level = level;
+    for (int i = 11; i > 0; i--) {
+        _bars[i] = _bars[i - 1] * 0.88f;
+    }
+    _bars[0] = fmaxf(0.12f, fminf(1.0f, level));
+    [self setNeedsDisplay:YES];
+}
+- (void)setActive:(BOOL)active {
+    _active = active;
+    if (!active) {
+        for (int i = 0; i < 12; i++) _bars[i] = 0.12f;
+    }
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    if (!_active) return;
+    NSColor *gold = [NSColor colorWithCalibratedRed:0.86 green:0.69 blue:0.35 alpha:0.95];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    int count = 12;
+    CGFloat barW = 2.6;
+    CGFloat gap = (w - count * barW) / (count - 1);
+    for (int i = 0; i < count; i++) {
+        // Symmetric bell profile
+        int dist = abs(i - 5);
+        float amp = _bars[dist % 6];
+        CGFloat bh = fmaxf(3.0f, (CGFloat)amp * (h - 2.0f));
+        CGFloat x = i * (barW + gap);
+        CGFloat y = (h - bh) / 2.0;
+        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, y, barW, bh) xRadius:1.3 yRadius:1.3];
+        [[gold colorWithAlphaComponent:(0.45 + 0.55 * amp)] setFill];
+        [p fill];
+    }
 }
 @end
 
@@ -516,6 +1214,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 @property (nonatomic, copy) void (^onClose)(void);
 
 - (void)setStatus:(NSString *)text color:(NSColor *)color listening:(BOOL)listening;
+- (void)setContextBadge:(NSString *)badge;
+- (void)setAudioLevel:(float)level active:(BOOL)active;
 - (void)setTranscript:(NSString *)text;
 - (void)setResponse:(NSString *)text;
 - (void)appendResponse:(NSString *)chunk;
@@ -527,6 +1227,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSView *_statusDot;
     NSTextField *_statusLabel;
     NSTextField *_modeBadge;
+    NSTextField *_contextBadge;
+    SrutiWaveformView *_waveform;
     NSTextField *_transcriptLabel;
     NSTextView *_responseTextView;
     NSTextField *_inputField;
@@ -536,7 +1238,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (instancetype)init {
-    CGFloat w = 530.0, h = 345.0;
+    CGFloat w = 560.0, h = 355.0;
     NSRect sf = NSScreen.mainScreen ? NSScreen.mainScreen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     NSRect rect = NSMakeRect(NSMidX(sf) - w / 2.0, NSMinY(sf) + 90.0, w, h);
     self = [super initWithContentRect:rect
@@ -599,25 +1301,25 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     _modeBadge = [NSTextField labelWithString:[NSString stringWithFormat:@" %@ ", SrutiModeDisplayName(SrutiConfig.shared.mode)]];
     _modeBadge.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _modeBadge.textColor = [NSColor colorWithCalibratedWhite:0.92 alpha:0.9];
+    _modeBadge.textColor = [NSColor colorWithCalibratedWhite:0.92 alpha:0.92];
     _modeBadge.wantsLayer = YES;
     _modeBadge.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor;
     _modeBadge.layer.cornerRadius = 6.0;
 
-    _statusDot = [[NSView alloc] init];
-    _statusDot.wantsLayer = YES;
-    _statusDot.layer.cornerRadius = 4.5;
-    _statusDot.layer.backgroundColor = NSColor.systemGreenColor.CGColor;
-    _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
-    [NSLayoutConstraint activateConstraints:@[
-        [_statusDot.widthAnchor constraintEqualToConstant:9.0],
-        [_statusDot.heightAnchor constraintEqualToConstant:9.0]
-    ]];
+    _contextBadge = [NSTextField labelWithString:@""];
+    _contextBadge.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _contextBadge.textColor = _goldAccent;
+    _contextBadge.wantsLayer = YES;
+    _contextBadge.layer.backgroundColor = [_goldAccent colorWithAlphaComponent:0.14].CGColor;
+    _contextBadge.layer.cornerRadius = 6.0;
+    _contextBadge.hidden = YES;
 
-    _statusLabel = [NSTextField labelWithString:@"就緒 · 按 ⌥Space 說話"];
-    _statusLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    _statusLabel.textColor = [NSColor colorWithCalibratedWhite:0.86 alpha:0.92];
-    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _waveform = [[SrutiWaveformView alloc] initWithFrame:NSMakeRect(0, 0, 56, 18)];
+    _waveform.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [_waveform.widthAnchor constraintEqualToConstant:56.0],
+        [_waveform.heightAnchor constraintEqualToConstant:18.0]
+    ]];
 
     NSButton *closeBtn = [[NSButton alloc] init];
     closeBtn.bordered = NO;
@@ -627,17 +1329,38 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     closeBtn.action = @selector(handleClose);
 
     NSView *spacer1 = [[NSView alloc] init];
-    NSStackView *header = [NSStackView stackViewWithViews:@[titleLbl, devLbl, _modeBadge, _statusDot, _statusLabel, spacer1, closeBtn]];
+    NSStackView *header = [NSStackView stackViewWithViews:@[titleLbl, devLbl, _modeBadge, _contextBadge, spacer1, _waveform, closeBtn]];
     header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     header.alignment = NSLayoutAttributeCenterY;
     header.spacing = 7.0;
     header.translatesAutoresizingMaskIntoConstraints = NO;
 
+    _statusDot = [[NSView alloc] init];
+    _statusDot.wantsLayer = YES;
+    _statusDot.layer.cornerRadius = 4.0;
+    _statusDot.layer.backgroundColor = NSColor.systemGreenColor.CGColor;
+    _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [_statusDot.widthAnchor constraintEqualToConstant:8.0],
+        [_statusDot.heightAnchor constraintEqualToConstant:8.0]
+    ]];
+
+    _statusLabel = [NSTextField labelWithString:@"就緒 · ⌥Space 對話 · ⌥⇧Space 聽寫 · ⌥E 選字改寫"];
+    _statusLabel.font = [NSFont systemFontOfSize:11.2 weight:NSFontWeightMedium];
+    _statusLabel.textColor = [NSColor colorWithCalibratedWhite:0.82 alpha:0.9];
+    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSStackView *statusRow = [NSStackView stackViewWithViews:@[_statusDot, _statusLabel]];
+    statusRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    statusRow.alignment = NSLayoutAttributeCenterY;
+    statusRow.spacing = 6.0;
+    statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+
     _transcriptLabel = [NSTextField wrappingLabelWithString:@""];
     _transcriptLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
     _transcriptLabel.textColor = [NSColor colorWithCalibratedWhite:0.96 alpha:0.95];
     _transcriptLabel.maximumNumberOfLines = 3;
-    _transcriptLabel.placeholderString = @"按 ⌥Space 直接開口說話，或在下方輸入問題／指令…";
+    _transcriptLabel.placeholderString = @"按 ⌥Space 對話、⌥⇧Space 聽寫潤飾、或選中文字按 ⌥E 語音改寫…";
     _transcriptLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSView *transcriptBox = [[NSView alloc] init];
@@ -660,7 +1383,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     scroll.borderType = NSNoBorder;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _responseTextView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 490, 140)];
+    _responseTextView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 520, 140)];
     _responseTextView.editable = NO;
     _responseTextView.selectable = YES;
     _responseTextView.drawsBackground = NO;
@@ -692,10 +1415,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     toolbar.spacing = 6.0;
     toolbar.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSStackView *root = [NSStackView stackViewWithViews:@[header, transcriptBox, scroll, _inputField, toolbar]];
+    NSStackView *root = [NSStackView stackViewWithViews:@[header, statusRow, transcriptBox, scroll, _inputField, toolbar]];
     root.orientation = NSUserInterfaceLayoutOrientationVertical;
     root.alignment = NSLayoutAttributeLeading;
-    root.spacing = 10.0;
+    root.spacing = 8.0;
     root.translatesAutoresizingMaskIntoConstraints = NO;
     [visual addSubview:root];
 
@@ -705,9 +1428,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [root.leadingAnchor constraintEqualToAnchor:visual.leadingAnchor constant:16],
         [root.trailingAnchor constraintEqualToAnchor:visual.trailingAnchor constant:-16],
         [header.widthAnchor constraintEqualToAnchor:root.widthAnchor],
+        [statusRow.widthAnchor constraintEqualToAnchor:root.widthAnchor],
         [transcriptBox.widthAnchor constraintEqualToAnchor:root.widthAnchor],
         [scroll.widthAnchor constraintEqualToAnchor:root.widthAnchor],
-        [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:125],
+        [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:120],
         [_inputField.widthAnchor constraintEqualToAnchor:root.widthAnchor],
         [toolbar.widthAnchor constraintEqualToAnchor:root.widthAnchor]
     ]];
@@ -720,6 +1444,19 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _micButton.title = listening ? @" 停止 (⌥Space)" : @" 說話 (⌥Space)";
     _micButton.image = [NSImage imageWithSystemSymbolName:(listening ? @"stop.circle.fill" : @"mic.fill") accessibilityDescription:nil];
     _micButton.contentTintColor = listening ? NSColor.systemRedColor : _goldAccent;
+    _waveform.active = listening;
+}
+- (void)setContextBadge:(NSString *)badge {
+    if (badge.length > 0) {
+        _contextBadge.stringValue = [NSString stringWithFormat:@" %@ ", badge];
+        _contextBadge.hidden = NO;
+    } else {
+        _contextBadge.hidden = YES;
+    }
+}
+- (void)setAudioLevel:(float)level active:(BOOL)active {
+    _waveform.active = active;
+    _waveform.level = level;
 }
 - (void)setTranscript:(NSString *)text { _transcriptLabel.stringValue = text ?: @""; }
 - (void)setResponse:(NSString *)text {
@@ -773,7 +1510,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     SrutiHUDPanel *_hud;
     NSMutableArray<NSDictionary *> *_history;
     BOOL _ollamaHealthy;
+    BOOL _voiceServerHealthy;
+    NSString *_voiceServerEngine;
     NSNumber *_activeOneShotMode;
+    SrutiAppContext *_capturedAppContext;
+    NSString *_capturedSelection;
 }
 
 - (NSString *)systemPrompt {
@@ -787,6 +1528,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [SrutiPersonalStore shared]; // Ensure ~/.config/sruti/dictionary.json exists
 
     _hotKeys = [[SrutiHotKeyManager alloc] init];
     _speech = [[SrutiSpeechController alloc] init];
@@ -800,7 +1542,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [self rebuildMenu];
     [self wireCallbacks];
     [_hotKeys registerHotKeys];
-    [self refreshOllamaHealth];
+    [self refreshHealth];
 }
 
 - (void)updateStatusIconListening:(BOOL)listening {
@@ -813,31 +1555,49 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     btn.contentTintColor = listening ? NSColor.systemRedColor : nil;
 }
 
+- (NSString *)currentVoiceLabel {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    if (cfg.useLocalVoiceClone) {
+        return _voiceServerHealthy ? [NSString stringWithFormat:@"本機克隆 (%@)", _voiceServerEngine ?: @"MLX"] : @"本機克隆（未連線）";
+    }
+    if (cfg.voiceIdentifier.length > 0) {
+        AVSpeechSynthesisVoice *v = [AVSpeechSynthesisVoice voiceWithIdentifier:cfg.voiceIdentifier];
+        if (v) return [NSString stringWithFormat:@"%@ (%@)", v.name, v.language];
+    }
+    return @"自動高音質系統語音";
+}
+
 - (void)rebuildMenu {
     NSMenu *menu = [[NSMenu alloc] init];
     SrutiConfig *cfg = SrutiConfig.shared;
 
-    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"Śruti (श्रुति) · 本機離線語音助手" action:nil keyEquivalent:@""];
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"Śruti (श्रुति) v1.1 · 本機離線語音副駕" action:nil keyEquivalent:@""];
     hdr.enabled = NO;
     [menu addItem:hdr];
 
     NSString *hTitle = _ollamaHealthy
-        ? [NSString stringWithFormat:@"● 本機已連線：%@", cfg.modelName]
+        ? [NSString stringWithFormat:@"● 本機模型已連線：%@", cfg.modelName]
         : @"○ 未偵測到 Ollama（點此重新檢測）";
     NSMenuItem *health = [[NSMenuItem alloc] initWithTitle:hTitle action:@selector(menuRefreshHealth) keyEquivalent:@""];
     health.target = self;
     [menu addItem:health];
     [menu addItem:[NSMenuItem separatorItem]];
 
+    // Primary Actions
     NSMenuItem *listen = [[NSMenuItem alloc] initWithTitle:(_speech.isListening ? @"停止聆聽（⌥ Space）" : @"開始語音對話／指令（⌥ Space）")
                                                     action:@selector(menuToggleListen) keyEquivalent:@""];
     listen.target = self;
     [menu addItem:listen];
 
-    NSMenuItem *dictate = [[NSMenuItem alloc] initWithTitle:@"Typeless 聽寫潤飾（⌥⇧ Space）"
+    NSMenuItem *dictate = [[NSMenuItem alloc] initWithTitle:@"Typeless 情境聽寫潤飾（⌥⇧ Space）"
                                                      action:@selector(menuTriggerDictate) keyEquivalent:@""];
     dictate.target = self;
     [menu addItem:dictate];
+
+    NSMenuItem *speakEdit = [[NSMenuItem alloc] initWithTitle:@"選中文字語音改寫（⌥ E）"
+                                                       action:@selector(menuTriggerSpeakEdit) keyEquivalent:@""];
+    speakEdit.target = self;
+    [menu addItem:speakEdit];
 
     NSMenuItem *hudItem = [[NSMenuItem alloc] initWithTitle:(_hud.isVisible ? @"隱藏浮動視窗（⌥⌘ Space）" : @"顯示浮動視窗（⌥⌘ Space）")
                                                      action:@selector(menuToggleHUD) keyEquivalent:@""];
@@ -859,7 +1619,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     modeParent.submenu = modeMenu;
     [menu addItem:modeParent];
 
-    // Language submenu
+    // Recognition Language submenu
     NSMenu *langMenu = [[NSMenu alloc] init];
     NSArray<NSArray<NSString *> *> *langs = @[
         @[@"zh-TW", @"繁體中文 (zh-TW)"],
@@ -878,15 +1638,155 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     langParent.submenu = langMenu;
     [menu addItem:langParent];
 
+    // Silence Timeout submenu
+    NSMenu *silMenu = [[NSMenu alloc] init];
+    NSArray<NSArray *> *silOpts = @[
+        @[@1.8, @"快速停頓送出（1.8 秒）"],
+        @[@2.2, @"標準停頓送出（2.2 秒）"],
+        @[@3.5, @"從容思考停頓（3.5 秒）"],
+        @[@0.0, @"不自動停止（再按快捷鍵送出）"]
+    ];
+    for (NSArray *opt in silOpts) {
+        double sec = [opt[0] doubleValue];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:opt[1] action:@selector(menuSelectSilence:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = opt[0];
+        it.state = (fabs(cfg.silenceTimeout - sec) < 0.05) ? NSControlStateValueOn : NSControlStateValueOff;
+        [silMenu addItem:it];
+    }
+    NSString *silTitle = cfg.silenceTimeout <= 0.1
+        ? @"停頓自動送出：手動"
+        : [NSString stringWithFormat:@"停頓自動送出：%.1f 秒", cfg.silenceTimeout];
+    NSMenuItem *silParent = [[NSMenuItem alloc] initWithTitle:silTitle action:nil keyEquivalent:@""];
+    silParent.submenu = silMenu;
+    [menu addItem:silParent];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    // Voice Timbre & Cloning submenu
+    NSMenu *voiceMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *cloneToggle = [[NSMenuItem alloc] initWithTitle:(_voiceServerHealthy
+        ? [NSString stringWithFormat:@"● 使用本機開源音色克隆 (%@)", _voiceServerEngine ?: @"MLX"]
+        : @"○ 使用本機開源音色克隆 (MLX Qwen3-TTS / F5-TTS)")
+        action:@selector(menuToggleLocalClone) keyEquivalent:@""];
+    cloneToggle.target = self;
+    cloneToggle.state = cfg.useLocalVoiceClone ? NSControlStateValueOn : NSControlStateValueOff;
+    [voiceMenu addItem:cloneToggle];
+
+    BOOL hasRef = [NSFileManager.defaultManager fileExistsAtPath:cfg.voiceCloneWavURL.path];
+    NSMenuItem *recSample = [[NSMenuItem alloc] initWithTitle:(hasRef ? @"重新錄製我的聲音樣本（8 秒 · 已錄製）" : @"錄製我的聲音樣本（8 秒克隆用）")
+                                                       action:@selector(menuRecordVoiceSample) keyEquivalent:@""];
+    recSample.target = self;
+    [voiceMenu addItem:recSample];
+
+    NSMenuItem *testVoice = [[NSMenuItem alloc] initWithTitle:@"試聽目前語音音色" action:@selector(menuTestVoice) keyEquivalent:@""];
+    testVoice.target = self;
+    [voiceMenu addItem:testVoice];
+
+    [voiceMenu addItem:[NSMenuItem separatorItem]];
+
+    // Apple Personal Voice authorization
+    if (@available(macOS 14.0, *)) {
+        AVSpeechSynthesisPersonalVoiceAuthorizationStatus pvStatus = AVSpeechSynthesizer.personalVoiceAuthorizationStatus;
+        NSString *pvTitle = (pvStatus == AVSpeechSynthesisPersonalVoiceAuthorizationStatusAuthorized)
+            ? @"✓ 已授權 Apple 個人聲音（系統原生克隆）"
+            : @"授權 Apple 個人聲音（macOS 原生聲音克隆）";
+        NSMenuItem *pvItem = [[NSMenuItem alloc] initWithTitle:pvTitle action:@selector(menuAuthorizePersonalVoice) keyEquivalent:@""];
+        pvItem.target = self;
+        [voiceMenu addItem:pvItem];
+    }
+
+    NSMenuItem *autoVoice = [[NSMenuItem alloc] initWithTitle:@"自動選擇最佳系統語音（優先增強／高階）" action:@selector(menuSelectVoice:) keyEquivalent:@""];
+    autoVoice.target = self;
+    autoVoice.representedObject = @"";
+    autoVoice.state = (!cfg.useLocalVoiceClone && cfg.voiceIdentifier.length == 0) ? NSControlStateValueOn : NSControlStateValueOff;
+    [voiceMenu addItem:autoVoice];
+
+    NSArray<AVSpeechSynthesisVoice *> *voices = [SrutiSpeaker curatedVoices];
+    NSUInteger maxShow = MIN(voices.count, (NSUInteger)22);
+    for (NSUInteger i = 0; i < maxShow; i++) {
+        AVSpeechSynthesisVoice *v = voices[i];
+        NSString *badge = [SrutiSpeaker qualityBadgeForVoice:v];
+        NSString *label = badge.length > 0
+            ? [NSString stringWithFormat:@"%@ (%@ · %@)", v.name, v.language, badge]
+            : [NSString stringWithFormat:@"%@ (%@)", v.name, v.language];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:label action:@selector(menuSelectVoice:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = v.identifier;
+        it.state = (!cfg.useLocalVoiceClone && [cfg.voiceIdentifier isEqualToString:v.identifier]) ? NSControlStateValueOn : NSControlStateValueOff;
+        [voiceMenu addItem:it];
+    }
+
+    [voiceMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *dlVoices = [[NSMenuItem alloc] initWithTitle:@"打開「系統設定 → 輔助使用」下載更多高音質／個人聲音…" action:@selector(menuOpenVoiceSettings) keyEquivalent:@""];
+    dlVoices.target = self;
+    [voiceMenu addItem:dlVoices];
+
+    // Speech Rate submenu inside voice menu
+    NSMenu *rateMenu = [[NSMenu alloc] init];
+    for (NSArray *r in @[@[@0.92, @"0.9x 沉穩"], @[@1.00, @"1.0x 標準"], @[@1.08, @"1.1x 明快"], @[@1.20, @"1.2x 快速"]]) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:r[1] action:@selector(menuSelectRate:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = r[0];
+        it.state = (fabsf(cfg.speechRateMultiplier - [r[0] floatValue]) < 0.05f) ? NSControlStateValueOn : NSControlStateValueOff;
+        [rateMenu addItem:it];
+    }
+    NSMenuItem *rateParent = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"語音語速：%.2fx", cfg.speechRateMultiplier] action:nil keyEquivalent:@""];
+    rateParent.submenu = rateMenu;
+    [voiceMenu addItem:rateParent];
+
+    NSMenuItem *voiceParent = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"語音音色：%@", [self currentVoiceLabel]] action:nil keyEquivalent:@""];
+    voiceParent.submenu = voiceMenu;
+    [menu addItem:voiceParent];
+
+    // Personal Dictionary & History
+    NSMenuItem *dictItem = [[NSMenuItem alloc] initWithTitle:@"編輯個人詞典與語音片段 (dictionary.json)…" action:@selector(menuOpenDictionary) keyEquivalent:@""];
+    dictItem.target = self;
+    [menu addItem:dictItem];
+
+    NSMenu *histMenu = [[NSMenu alloc] init];
+    NSArray<NSDictionary *> *hist = [[SrutiPersonalStore shared] recentHistory];
+    if (hist.count == 0) {
+        NSMenuItem *empty = [[NSMenuItem alloc] initWithTitle:@"尚無聽寫記錄" action:nil keyEquivalent:@""];
+        empty.enabled = NO;
+        [histMenu addItem:empty];
+    } else {
+        for (NSDictionary *entry in hist) {
+            NSString *txt = entry[@"text"] ?: @"";
+            NSString *preview = [[txt stringByReplacingOccurrencesOfString:@"\n" withString:@" "] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (preview.length > 34) preview = [[preview substringToIndex:34] stringByAppendingString:@"…"];
+            NSString *title = [NSString stringWithFormat:@"[%@] %@", entry[@"time"] ?: @"", preview];
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:@selector(menuCopyHistoryEntry:) keyEquivalent:@""];
+            it.target = self;
+            it.representedObject = txt;
+            [histMenu addItem:it];
+        }
+        [histMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *clrH = [[NSMenuItem alloc] initWithTitle:@"清除歷史記錄" action:@selector(menuClearHistory) keyEquivalent:@""];
+        clrH.target = self;
+        [histMenu addItem:clrH];
+    }
+    NSMenuItem *histParent = [[NSMenuItem alloc] initWithTitle:@"最近聽寫記錄（點擊複製）" action:nil keyEquivalent:@""];
+    histParent.submenu = histMenu;
+    [menu addItem:histParent];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
     NSMenuItem *speakItem = [[NSMenuItem alloc] initWithTitle:@"語音唸出對話回覆" action:@selector(menuToggleSpeak) keyEquivalent:@""];
     speakItem.target = self;
     speakItem.state = cfg.speakReplies ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:speakItem];
 
-    NSMenuItem *pasteItem = [[NSMenuItem alloc] initWithTitle:@"聽寫完成自動貼上（⌘V）" action:@selector(menuToggleAutoPaste) keyEquivalent:@""];
+    NSMenuItem *pasteItem = [[NSMenuItem alloc] initWithTitle:@"聽寫／改寫完成自動貼上（⌘V）" action:@selector(menuToggleAutoPaste) keyEquivalent:@""];
     pasteItem.target = self;
     pasteItem.state = cfg.autoPaste ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:pasteItem];
+
+    NSMenuItem *restoreClipItem = [[NSMenuItem alloc] initWithTitle:@"貼上後自動還原原剪貼簿" action:@selector(menuToggleRestoreClipboard) keyEquivalent:@""];
+    restoreClipItem.target = self;
+    restoreClipItem.state = cfg.restoreClipboard ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:restoreClipItem];
 
     NSMenuItem *thinkItem = [[NSMenuItem alloc] initWithTitle:@"開啟 Gemma 4 深度思考（較慢）" action:@selector(menuToggleThink) keyEquivalent:@""];
     thinkItem.target = self;
@@ -915,8 +1815,13 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         if (hkId == 1) [s toggleListeningWithOverride:nil];
         else if (hkId == 2) [s toggleListeningWithOverride:@(SrutiModeDictate)];
         else if (hkId == 3) [s toggleHUD];
+        else if (hkId == 4) [s triggerSpeakToEdit];
     };
 
+    _speech.onAudioLevel = ^(float level) {
+        __strong typeof(ws) s = ws;
+        if (s) [s->_hud setAudioLevel:level active:s->_speech.isListening];
+    };
     _speech.onPartial = ^(NSString *text) {
         __strong typeof(ws) s = ws;
         if (s) [s->_hud setTranscript:[NSString stringWithFormat:@"🎙 %@", text]];
@@ -947,6 +1852,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _speaker.onStateChange = ^(BOOL speaking) {
         __strong typeof(ws) s = ws;
         if (s) [s->_hud setSpeaking:speaking];
+    };
+    _speaker.onNotice = ^(NSString *notice) {
+        __strong typeof(ws) s = ws;
+        if (s) [s->_hud setStatus:notice color:NSColor.systemOrangeColor listening:NO];
     };
 
     _hud.onMicToggle = ^{ [ws toggleListeningWithOverride:nil]; };
@@ -979,8 +1888,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         __strong typeof(ws) s = ws;
         if (!s) return;
         [s->_history removeAllObjects];
+        s->_capturedSelection = nil;
         [s->_hud setTranscript:@""];
         [s->_hud setResponse:@""];
+        [s->_hud setContextBadge:nil];
         [s->_hud setStatus:@"對話已清空 · 按 ⌥Space 說話" color:NSColor.systemGreenColor listening:NO];
     };
     _hud.onClose = ^{
@@ -994,15 +1905,77 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     };
 }
 
+- (void)captureSelectionWithCompletion:(void (^)(NSString *selected))completion {
+    NSString *axSel = SrutiTryReadAXSelectedText();
+    if (axSel.length > 0) {
+        completion(axSel);
+        return;
+    }
+    if (!AXIsProcessTrusted()) {
+        completion(nil);
+        return;
+    }
+    // Fallback: snapshot clipboard, fire Cmd+C, read selection, restore clipboard
+    NSArray *snap = SrutiSnapshotPasteboard();
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    NSInteger beforeCount = pb.changeCount;
+    SrutiPostCmdKey((CGKeyCode)kVK_ANSI_C);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(130 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        NSString *captured = nil;
+        if (pb.changeCount != beforeCount) {
+            captured = [[pb stringForType:NSPasteboardTypeString]
+                        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSInteger afterCopyCount = pb.changeCount;
+            SrutiRestorePasteboard(snap, afterCopyCount);
+        }
+        completion(captured.length > 0 ? captured : nil);
+    });
+}
+
+- (void)triggerSpeakToEdit {
+    if (_speech.isListening) {
+        [_speech stopAndFinish];
+        return;
+    }
+    SrutiAppContext *ctx = [SrutiAppContext captureFrontmostExcludingSelf];
+    if (ctx) _capturedAppContext = ctx;
+
+    __weak typeof(self) ws = self;
+    [self captureSelectionWithCompletion:^(NSString *selected) {
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        if (selected.length == 0) {
+            // Fallback to clipboard text if nothing is selected
+            selected = [s readClipboardString];
+        }
+        if (selected.length == 0) {
+            [s->_hud orderFrontRegardless];
+            [s->_hud setContextBadge:@"選字改寫"];
+            [s->_hud setStatus:@"請先選取一段文字（或複製到剪貼簿），再按 ⌥E 說出改寫指令" color:NSColor.systemOrangeColor listening:NO];
+            return;
+        }
+        s->_capturedSelection = selected;
+        [s toggleListeningWithOverride:@(SrutiModeSpeakEdit)];
+    }];
+}
+
 - (void)toggleListeningWithOverride:(NSNumber *)overrideMode {
     [_speaker stop];
     if (_speech.isListening) {
         [_speech stopAndFinish];
         return;
     }
+    SrutiAppContext *ctx = [SrutiAppContext captureFrontmostExcludingSelf];
+    if (ctx) _capturedAppContext = ctx;
+
     _activeOneShotMode = overrideMode;
     SrutiMode effective = overrideMode ? (SrutiMode)overrideMode.integerValue : SrutiConfig.shared.mode;
     [_hud orderFrontRegardless];
+    if (effective == SrutiModeSpeakEdit) {
+        [_hud setContextBadge:[NSString stringWithFormat:@"選字改寫 · %lu字", (unsigned long)_capturedSelection.length]];
+    } else if (_capturedAppContext) {
+        [_hud setContextBadge:_capturedAppContext.displayLabel];
+    }
     [_hud setStatus:@"檢查麥克風與語音辨識權限…" color:NSColor.systemYellowColor listening:NO];
 
     __weak typeof(self) ws = self;
@@ -1016,12 +1989,22 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         }
         [s updateStatusIconListening:YES];
         [s rebuildMenu];
-        NSString *hint = (effective == SrutiModeDictate)
-            ? @"正在聽寫（停頓 2 秒自動潤飾，或再按 ⌥Space）…"
-            : @"正在聆聽（停頓 2 秒自動送出，或再按 ⌥Space）…";
+        NSTimeInterval sil = SrutiConfig.shared.silenceTimeout;
+        NSString *stopHint = (sil <= 0.1) ? @"講完請再按快捷鍵" : [NSString stringWithFormat:@"停頓 %.1f 秒自動送出", sil];
+        NSString *hint = nil;
+        if (effective == SrutiModeSpeakEdit) {
+            hint = [NSString stringWithFormat:@"請說改寫指令（例如：縮短、改正式、翻成德文 · %@）…", stopHint];
+        } else if (effective == SrutiModeDictate) {
+            hint = [NSString stringWithFormat:@"Typeless 聽寫中（%@）…", stopHint];
+        } else {
+            hint = [NSString stringWithFormat:@"正在聆聽（%@）…", stopHint];
+        }
         [s->_hud setStatus:hint color:NSColor.systemRedColor listening:YES];
         [s->_hud setTranscript:@"🎙 聆聽中…"];
-        [s->_speech startListeningWithLocale:SrutiConfig.shared.localeIdentifier autoStopOnSilence:YES];
+        NSArray<NSString *> *vocab = [[SrutiPersonalStore shared] vocabularyTerms];
+        [s->_speech startListeningWithLocale:SrutiConfig.shared.localeIdentifier
+                           contextualStrings:vocab
+                              silenceTimeout:sil];
     }];
 }
 
@@ -1044,14 +2027,60 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSString *text = [rawText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (text.length == 0) return;
 
-    if (mode == SrutiModeDictate) {
-        [self runSingleTaskWithStatus:@"Gemma 4 正在去口癖與學術潤飾…"
-                               system:@"你是 Typeless 風格的本機語音潤飾引擎。請將使用者的口述語音轉寫整理成流暢、準確的書面語：去除口癖（那個、就是、然後、嗯、呃）、補齊正確標點與段落、保留專有名詞原意。只輸出成品正文，絕不加任何解釋或引號。"
-                                 user:text images:nil autoPaste:YES speak:NO alwaysCopy:YES obsidianTitle:nil];
+    SrutiPersonalStore *store = [SrutiPersonalStore shared];
+    NSString *lower = text.lowercaseString;
+
+    // Speak-to-Edit Selected Text mode (Typeless "Speak to Edit")
+    if (mode == SrutiModeSpeakEdit && _capturedSelection.length > 0) {
+        NSString *selected = _capturedSelection;
+        _capturedSelection = nil;
+        BOOL isQueryOnly = [self string:lower containsAny:@[@"解釋", @"解释", @"什麼意思", @"什么意思", @"分析", @"評論", @"评价", @"問", @"總結一下給我聽"]];
+        NSString *sys = isQueryOnly
+            ? @"你是語文學與寫作助手。請根據使用者選取的文字回答其問題，簡潔準確，使用現代繁體中文。"
+            : [NSString stringWithFormat:
+               @"你是 Typeless 風格的行內文字編輯器。請嚴格依照使用者的語音指令修改、翻譯或改寫「選取原文」。\n"
+               @"規則：\n"
+               @"1. 只輸出改寫後的最終正文，絕不加任何解釋、標題、引號或前後綴。\n"
+               @"2. 保留原有的專有名詞與變音符號；中文改寫請使用曉暢明白的現代漢語。%@",
+               [store vocabularyPromptInstruction]];
+        NSString *userPrompt = [NSString stringWithFormat:@"語音指令：%@\n\n選取原文：\n%@", text, selected];
+        [self runSingleTaskWithStatus:(isQueryOnly ? @"Gemma 4 正在解讀選取文字…" : @"Gemma 4 正在依語音指令改寫選字…")
+                               system:sys user:userPrompt images:nil
+                            autoPaste:!isQueryOnly speak:isQueryOnly alwaysCopy:YES
+                        obsidianTitle:nil historyMode:@"選字改寫"];
         return;
     }
 
-    NSString *lower = text.lowercaseString;
+    // Typeless Context-Aware Dictation mode
+    if (mode == SrutiModeDictate) {
+        // Instant Voice Snippet Expansion (zero LLM latency!)
+        NSString *snippet = [store matchSnippetForSpokenText:text];
+        if (snippet.length > 0) {
+            [_hud setResponse:snippet];
+            [store recordHistoryText:snippet mode:@"語音片段" app:_capturedAppContext.appName];
+            [self rebuildMenu];
+            [self deliverFinalText:snippet autoPaste:YES alwaysCopy:YES];
+            return;
+        }
+
+        NSString *ctxHint = _capturedAppContext ? _capturedAppContext.tonePrompt : @"請整理為自然流暢的現代書面語。";
+        NSString *dictPrompt = [NSString stringWithFormat:
+            @"你是 Typeless 風格的本機智能語音潤飾引擎。\n"
+            @"任務：將使用者的口述語音轉寫整理成可直接貼上使用的成品文字。\n"
+            @"核心規則：\n"
+            @"1. 去口癖與重複：移除「那個、就是、然後、嗯、呃、um、uh」等贅詞與口吃重複。\n"
+            @"2. 中途自我更正（Auto-Edit）：若說話者中途改口（例如「三點…不對改四點」、「呃我是說…」），直接刪除被否定的前半段，只保留最終正確意思。\n"
+            @"3. 智能排版：若口述列舉多項要點（第一／第二／首先／其次等），自動排版為清晰的條列或編號清單。\n"
+            @"4. 情境語氣：%@\n"
+            @"5. 只輸出最終成品正文，絕不加任何解釋、引號或前言。%@",
+            ctxHint, [store vocabularyPromptInstruction]];
+
+        [self runSingleTaskWithStatus:[NSString stringWithFormat:@"Gemma 4 正在潤飾（%@）…", _capturedAppContext.displayLabel ?: @"Typeless"]
+                               system:dictPrompt user:text images:nil
+                            autoPaste:YES speak:NO alwaysCopy:YES
+                        obsidianTitle:nil historyMode:@"Typeless 聽寫"];
+        return;
+    }
 
     // 1. Open App by Voice
     if ([self string:lower containsAny:@[@"打開", @"開啟", @"打开", @"开启", @"open "]]) {
@@ -1074,7 +2103,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                 : [NSString stringWithFormat:@"請精確辨識並回答使用者關於這張圖片的要求（若是文字或表格請整理為乾淨 Markdown）。使用者要求：%@", text];
             [self runSingleTaskWithStatus:@"Gemma 4 視覺引擎正在看剪貼簿截圖…"
                                    system:[self systemPrompt]
-                                     user:prompt images:@[b64] autoPaste:NO speak:NO alwaysCopy:YES obsidianTitle:nil];
+                                     user:prompt images:@[b64] autoPaste:NO speak:NO alwaysCopy:YES
+                            obsidianTitle:nil historyMode:@"視覺 OCR"];
         } else {
             [_hud setResponse:@"剪貼簿目前沒有圖片。請先按 ⌃⌘⇧4 截圖到剪貼簿，再按 ⌥Space 跟我說「看截圖」或「截圖轉 LaTeX」。"];
             [_hud setStatus:@"剪貼簿無圖片" color:NSColor.systemOrangeColor listening:NO];
@@ -1093,7 +2123,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             else if ([self string:lower containsAny:@[@"英文", @"英語", @"英语"]]) target = @"自然道地的學術英文（English）";
             [self runSingleTaskWithStatus:@"Gemma 4 正在離線翻譯剪貼簿…"
                                    system:[NSString stringWithFormat:@"你是專業學術翻譯。請將以下文字翻譯為%@，只輸出譯文，不加多餘解釋。", target]
-                                     user:clip images:nil autoPaste:YES speak:NO alwaysCopy:YES obsidianTitle:nil];
+                                     user:clip images:nil autoPaste:YES speak:NO alwaysCopy:YES
+                            obsidianTitle:nil historyMode:@"離線翻譯"];
             return;
         }
     }
@@ -1104,7 +2135,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         if (clip.length > 0) {
             [self runSingleTaskWithStatus:@"Gemma 4 正在潤飾剪貼簿內容…"
                                    system:@"你是人文學術編輯。請將以下文字潤飾為流暢、嚴謹的學術書面語（若為中文用現代繁體中文，保留專有名詞，不造古董文言腔），只輸出潤飾後正文。"
-                                     user:clip images:nil autoPaste:YES speak:NO alwaysCopy:YES obsidianTitle:nil];
+                                     user:clip images:nil autoPaste:YES speak:NO alwaysCopy:YES
+                            obsidianTitle:nil historyMode:@"學術潤飾"];
             return;
         }
     }
@@ -1115,7 +2147,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         if (src.length == 0) src = text;
         [self runSingleTaskWithStatus:@"Gemma 4 正在轉換標準 BibTeX…"
                                system:@"你是 BibTeX 專家。請將輸入文字轉成標準 BibTeX（保留原語種與變音符號，不編造欄位），只輸出 ```bibtex ... ```。"
-                                 user:src images:nil autoPaste:YES speak:NO alwaysCopy:YES obsidianTitle:nil];
+                                 user:src images:nil autoPaste:YES speak:NO alwaysCopy:YES
+                        obsidianTitle:nil historyMode:@"BibTeX"];
         return;
     }
 
@@ -1126,12 +2159,33 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         NSString *today = [df stringFromDate:[NSDate date]];
         [self runSingleTaskWithStatus:@"Gemma 4 正在整理並存入 Obsidian…"
                                system:[NSString stringWithFormat:@"請將使用者的語音筆記整理成一份簡潔的 Obsidian Markdown 筆記，開頭附 YAML frontmatter（date: %@, tags: [2-4個相關標籤]），並分段整理重點。", today]
-                                 user:text images:nil autoPaste:NO speak:NO alwaysCopy:YES obsidianTitle:@"Śruti 語音筆記"];
+                                 user:text images:nil autoPaste:NO speak:NO alwaysCopy:YES
+                        obsidianTitle:@"Śruti 語音筆記" historyMode:@"Obsidian 筆記"];
         return;
     }
 
     // 7. General Multi-Turn Voice Chat
     [self runMultiTurnChat:text];
+}
+
+- (void)deliverFinalText:(NSString *)text autoPaste:(BOOL)autoPaste alwaysCopy:(BOOL)alwaysCopy {
+    if (autoPaste && SrutiConfig.shared.autoPaste) {
+        BOOL pasted = [self pasteText:text restoreClipboard:SrutiConfig.shared.restoreClipboard];
+        if (pasted) {
+            NSString *msg = SrutiConfig.shared.restoreClipboard
+                ? @"完成 · 已自動貼入並保留原剪貼簿"
+                : @"完成 · 已自動貼入目前視窗";
+            [_hud setStatus:msg color:NSColor.systemGreenColor listening:NO];
+        } else {
+            [self copyToPasteboard:text];
+            [_hud setStatus:@"完成 · 已複製（開啟輔助使用權限可自動貼上）" color:NSColor.systemGreenColor listening:NO];
+        }
+    } else if (alwaysCopy) {
+        [self copyToPasteboard:text];
+        [_hud setStatus:@"完成 · 已複製到剪貼簿（按 ⌘V 貼上）" color:NSColor.systemGreenColor listening:NO];
+    } else {
+        [_hud setStatus:@"完成 · 按 ⌥Space 繼續" color:NSColor.systemGreenColor listening:NO];
+    }
 }
 
 - (void)runSingleTaskWithStatus:(NSString *)status
@@ -1141,7 +2195,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                       autoPaste:(BOOL)autoPaste
                           speak:(BOOL)speak
                      alwaysCopy:(BOOL)alwaysCopy
-                  obsidianTitle:(NSString *)obsidianTitle {
+                  obsidianTitle:(NSString *)obsidianTitle
+                    historyMode:(NSString *)historyMode {
     [_hud setStatus:status color:NSColor.systemOrangeColor listening:NO];
     [_hud setResponse:@""];
     NSMutableDictionary *userMsg = [@{@"role": @"user", @"content": user} mutableCopy];
@@ -1161,17 +2216,20 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                 [s->_hud setStatus:[NSString stringWithFormat:@"失敗：%@", err.localizedDescription] color:NSColor.systemRedColor listening:NO];
                 return;
             }
-            if (obsidianTitle) [s saveNoteToObsidian:obsidianTitle body:full];
-            if (autoPaste || alwaysCopy) [s copyToPasteboard:full];
-            if (autoPaste && SrutiConfig.shared.autoPaste) {
-                BOOL pasted = [s tryAutoPaste];
-                [s->_hud setStatus:(pasted ? @"完成 · 已自動貼入目前視窗" : @"完成 · 已複製到剪貼簿（按 ⌘V 貼上）")
-                             color:NSColor.systemGreenColor listening:NO];
-            } else if (!obsidianTitle) {
-                [s->_hud setStatus:(alwaysCopy ? @"完成 · 已複製到剪貼簿（按 ⌘V 貼上）" : @"完成 · 按 ⌥Space 繼續")
-                             color:NSColor.systemGreenColor listening:NO];
+            NSString *cleaned = [[SrutiPersonalStore shared] applyReplacementsToText:full];
+            if (![cleaned isEqualToString:full]) {
+                [s->_hud setResponse:cleaned];
             }
-            if (speak && SrutiConfig.shared.speakReplies) [s->_speaker speak:full];
+            [[SrutiPersonalStore shared] recordHistoryText:cleaned mode:historyMode app:s->_capturedAppContext.appName];
+            [s rebuildMenu];
+
+            if (obsidianTitle) {
+                [s saveNoteToObsidian:obsidianTitle body:cleaned];
+                if (alwaysCopy) [s copyToPasteboard:cleaned];
+            } else {
+                [s deliverFinalText:cleaned autoPaste:autoPaste alwaysCopy:alwaysCopy];
+            }
+            if (speak && SrutiConfig.shared.speakReplies) [s->_speaker speak:cleaned];
         }];
 }
 
@@ -1204,6 +2262,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                 return;
             }
             [s->_history addObject:@{@"role": @"assistant", @"content": full}];
+            [[SrutiPersonalStore shared] recordHistoryText:full mode:@"對話" app:s->_capturedAppContext.appName];
+            [s rebuildMenu];
             [s copyToPasteboard:full];
             [s->_hud setStatus:@"完成 · 已複製 · 按 ⌥Space 繼續對話" color:NSColor.systemGreenColor listening:NO];
             if (SrutiConfig.shared.speakReplies) [s->_speaker speak:full];
@@ -1257,18 +2317,17 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [NSPasteboard.generalPasteboard setString:text forType:NSPasteboardTypeString];
 }
 
-- (BOOL)tryAutoPaste {
+- (BOOL)pasteText:(NSString *)text restoreClipboard:(BOOL)restore {
     if (!AXIsProcessTrusted()) return NO;
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, true);
-    CGEventSetFlags(down, kCGEventFlagMaskCommand);
-    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, false);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    CGEventPost(kCGHIDEventTap, down);
-    CGEventPost(kCGHIDEventTap, up);
-    CFRelease(down);
-    CFRelease(up);
-    if (src) CFRelease(src);
+    NSArray *snapshot = restore ? SrutiSnapshotPasteboard() : nil;
+    [self copyToPasteboard:text];
+    NSInteger expectedCount = NSPasteboard.generalPasteboard.changeCount;
+    SrutiPostCmdKey((CGKeyCode)kVK_ANSI_V);
+    if (restore && snapshot.count > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            SrutiRestorePasteboard(snapshot, expectedCount);
+        });
+    }
     return YES;
 }
 
@@ -1286,7 +2345,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }
 }
 
-- (void)refreshOllamaHealth {
+- (void)refreshHealth {
     __weak typeof(self) ws = self;
     [_ollama checkHealth:^(BOOL ok, NSArray<NSString *> *models) {
         __strong typeof(ws) s = ws;
@@ -1295,6 +2354,13 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         if (ok && models.count > 0 && ![models containsObject:SrutiConfig.shared.modelName]) {
             SrutiConfig.shared.modelName = models[0];
         }
+        [s rebuildMenu];
+    }];
+    [_speaker checkLocalVoiceServerHealth:^(BOOL ok, NSString *engineName) {
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        s->_voiceServerHealthy = ok;
+        s->_voiceServerEngine = engineName;
         [s rebuildMenu];
     }];
 }
@@ -1334,10 +2400,12 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 // MARK: Menu Actions
 
-- (void)menuRefreshHealth { [self refreshOllamaHealth]; }
+- (void)menuRefreshHealth { [self refreshHealth]; }
 - (void)menuToggleListen { [self toggleListeningWithOverride:nil]; }
 - (void)menuTriggerDictate { [self toggleListeningWithOverride:@(SrutiModeDictate)]; }
+- (void)menuTriggerSpeakEdit { [self triggerSpeakToEdit]; }
 - (void)menuToggleHUD { [self toggleHUD]; }
+
 - (void)menuSelectMode:(NSMenuItem *)sender {
     SrutiConfig.shared.mode = (SrutiMode)sender.tag;
     [_hud setStatus:[NSString stringWithFormat:@"已切換：%@", SrutiModeDisplayName(SrutiConfig.shared.mode)] color:NSColor.systemGreenColor listening:NO];
@@ -1348,6 +2416,108 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         SrutiConfig.shared.localeIdentifier = sender.representedObject;
         [self rebuildMenu];
     }
+}
+- (void)menuSelectSilence:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSNumber class]]) {
+        SrutiConfig.shared.silenceTimeout = [sender.representedObject doubleValue];
+        [self rebuildMenu];
+    }
+}
+- (void)menuSelectVoice:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        SrutiConfig.shared.useLocalVoiceClone = NO;
+        SrutiConfig.shared.voiceIdentifier = sender.representedObject;
+        [self rebuildMenu];
+        [_speaker speak:@"你好，這是 Śruti 目前選用的語音音色。"];
+    }
+}
+- (void)menuSelectRate:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSNumber class]]) {
+        SrutiConfig.shared.speechRateMultiplier = [sender.representedObject floatValue];
+        [self rebuildMenu];
+    }
+}
+- (void)menuToggleLocalClone {
+    SrutiConfig.shared.useLocalVoiceClone = !SrutiConfig.shared.useLocalVoiceClone;
+    [self refreshHealth];
+    if (SrutiConfig.shared.useLocalVoiceClone && !_voiceServerHealthy) {
+        [_hud orderFrontRegardless];
+        [_hud setStatus:@"請先啟動本機克隆服務：python3 scripts/voice_server.py" color:NSColor.systemOrangeColor listening:NO];
+    }
+    [self rebuildMenu];
+}
+- (void)menuRecordVoiceSample {
+    [_speaker stop];
+    [_hud orderFrontRegardless];
+    [_hud setContextBadge:@"音色採樣"];
+    [_hud setTranscript:[NSString stringWithFormat:@"請用自然語速朗讀下方句子（共 8 秒）：\n「%@」", kSrutiVoiceCloneSampleText]];
+    [_hud setResponse:@"錄音將儲存於 ~/.config/sruti/voice_clone/ref.wav，供本機 Qwen3-TTS / F5-TTS 零樣本克隆你的音色。全程 100% 留在本機。"];
+
+    __weak typeof(self) ws = self;
+    [_speech requestPermissions:^(BOOL granted, NSString *errMsg) {
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        if (!granted) {
+            [s->_hud setStatus:(errMsg ?: @"缺少麥克風權限") color:NSColor.systemRedColor listening:NO];
+            return;
+        }
+        SrutiConfig *cfg = SrutiConfig.shared;
+        [s->_speech recordVoiceSampleToURL:cfg.voiceCloneWavURL duration:8.0
+            onProgress:^(NSTimeInterval remaining, float level) {
+                __strong typeof(ws) st = ws;
+                if (!st) return;
+                [st->_hud setAudioLevel:level active:(remaining > 0)];
+                [st->_hud setStatus:[NSString stringWithFormat:@"正在錄製你的聲音樣本… 剩餘 %.1f 秒", remaining] color:NSColor.systemRedColor listening:YES];
+            }
+            completion:^(BOOL ok, NSString *err) {
+                __strong typeof(ws) st = ws;
+                if (!st) return;
+                if (ok) {
+                    [kSrutiVoiceCloneSampleText writeToURL:cfg.voiceCloneTextURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    [st->_hud setStatus:@"聲音樣本錄製完成！已存至 ~/.config/sruti/voice_clone/ref.wav" color:NSColor.systemGreenColor listening:NO];
+                    [st rebuildMenu];
+                } else {
+                    [st->_hud setStatus:[NSString stringWithFormat:@"錄音失敗：%@", err ?: @"未知錯誤"] color:NSColor.systemRedColor listening:NO];
+                }
+            }];
+    }];
+}
+- (void)menuTestVoice {
+    [_speaker speak:@"你好，我是 Śruti，很高興成為你的本機離線語音副駕。"];
+}
+- (void)menuAuthorizePersonalVoice {
+    if (@available(macOS 14.0, *)) {
+        __weak typeof(self) ws = self;
+        [AVSpeechSynthesizer requestPersonalVoiceAuthorizationWithCompletionHandler:^(AVSpeechSynthesisPersonalVoiceAuthorizationStatus status) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(ws) s = ws;
+                if (!s) return;
+                [s rebuildMenu];
+                if (status == AVSpeechSynthesisPersonalVoiceAuthorizationStatusAuthorized) {
+                    [s showAlert:@"Apple 個人聲音已授權" message:@"如果你已在「系統設定 → 輔助使用 → 個人聲音」建立並訓練個人聲音，現在就能在「語音音色」選單中直接選用！"];
+                } else {
+                    [s showAlert:@"請在系統設定開啟個人聲音" message:@"請前往「系統設定 → 輔助使用 → 個人聲音」，建立你的個人聲音並開啟「允許 App 要求使用」。"];
+                }
+            });
+        }];
+    }
+}
+- (void)menuOpenVoiceSettings {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Accessibility-Settings.extension"]];
+}
+- (void)menuOpenDictionary {
+    [[SrutiPersonalStore shared] ensureDefaultDictionaryExists];
+    [NSWorkspace.sharedWorkspace openURL:SrutiConfig.shared.dictionaryFileURL];
+}
+- (void)menuCopyHistoryEntry:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        [self copyToPasteboard:sender.representedObject];
+        [_hud setStatus:@"已從歷史記錄複製到剪貼簿（按 ⌘V 貼上）" color:NSColor.systemGreenColor listening:NO];
+    }
+}
+- (void)menuClearHistory {
+    [[SrutiPersonalStore shared] clearHistory];
+    [self rebuildMenu];
 }
 - (void)menuToggleSpeak {
     SrutiConfig.shared.speakReplies = !SrutiConfig.shared.speakReplies;
@@ -1360,6 +2530,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
     }
+    [self rebuildMenu];
+}
+- (void)menuToggleRestoreClipboard {
+    SrutiConfig.shared.restoreClipboard = !SrutiConfig.shared.restoreClipboard;
     [self rebuildMenu];
 }
 - (void)menuToggleThink {
