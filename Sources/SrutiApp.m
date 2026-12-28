@@ -1136,6 +1136,18 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSString *savedId = SrutiConfig.shared.voiceIdentifier;
     if (savedId.length > 0) {
         AVSpeechSynthesisVoice *picked = [AVSpeechSynthesisVoice voiceWithIdentifier:savedId];
+        if (!picked && [savedId containsString:@"personalvoice"] && self.onNotice) {
+            NSString *st = @"未知";
+            if (@available(macOS 14.0, *)) {
+                switch (AVSpeechSynthesizer.personalVoiceAuthorizationStatus) {
+                    case AVSpeechSynthesisPersonalVoiceAuthorizationStatusAuthorized: st = @"已授權但系統未提供此聲音"; break;
+                    case AVSpeechSynthesisPersonalVoiceAuthorizationStatusDenied: st = @"被拒絕"; break;
+                    case AVSpeechSynthesisPersonalVoiceAuthorizationStatusUnsupported: st = @"不支援"; break;
+                    default: st = @"尚未授權"; break;
+                }
+            }
+            self.onNotice([NSString stringWithFormat:@"個人聲音無法使用（%@），已改用系統語音 · 請重新點「授權 Apple 個人聲音」", st]);
+        }
         if (picked) {
             BOOL textIsZh = [lang isEqualToString:@"zh"];
             BOOL voiceIsZh = [picked.language hasPrefix:@"zh"];
@@ -1613,6 +1625,22 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [self wireCallbacks];
     [_hotKeys registerHotKeys];
     [self refreshHealth];
+
+    // Rebuild the voice menu when personal/system voices become available
+    __weak typeof(self) wsv = self;
+    [NSNotificationCenter.defaultCenter addObserverForName:AVSpeechSynthesisAvailableVoicesDidChangeNotification
+                                                    object:nil queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification *n) { (void)n; [wsv rebuildMenu]; }];
+    // Ad-hoc rebuilt apps may lose their Personal Voice grant: re-request quietly if a personal voice is selected
+    if (@available(macOS 14.0, *)) {
+        if ([SrutiConfig.shared.voiceIdentifier containsString:@"personalvoice"] &&
+            AVSpeechSynthesizer.personalVoiceAuthorizationStatus != AVSpeechSynthesisPersonalVoiceAuthorizationStatusAuthorized) {
+            [AVSpeechSynthesizer requestPersonalVoiceAuthorizationWithCompletionHandler:^(AVSpeechSynthesisPersonalVoiceAuthorizationStatus status) {
+                (void)status;
+                dispatch_async(dispatch_get_main_queue(), ^{ [wsv rebuildMenu]; });
+            }];
+        }
+    }
 }
 
 - (void)updateStatusIconListening:(BOOL)listening {
@@ -1765,6 +1793,20 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         NSMenuItem *pvItem = [[NSMenuItem alloc] initWithTitle:pvTitle action:@selector(menuAuthorizePersonalVoice) keyEquivalent:@""];
         pvItem.target = self;
         [voiceMenu addItem:pvItem];
+    }
+
+    {
+        NSUInteger pvCount = 0;
+        NSMutableArray<NSString *> *pvLangs = [NSMutableArray array];
+        for (AVSpeechSynthesisVoice *v in [AVSpeechSynthesisVoice speechVoices]) {
+            if ([SrutiSpeaker isPersonalVoice:v]) { pvCount++; [pvLangs addObject:v.language]; }
+        }
+        NSString *diag = pvCount > 0
+            ? [NSString stringWithFormat:@"偵測到 %lu 個個人聲音（%@）", (unsigned long)pvCount, [pvLangs componentsJoinedByString:@"、"]]
+            : @"未偵測到可用的個人聲音（請先授權）";
+        NSMenuItem *diagItem = [[NSMenuItem alloc] initWithTitle:diag action:nil keyEquivalent:@""];
+        diagItem.enabled = NO;
+        [voiceMenu addItem:diagItem];
     }
 
     NSMenuItem *autoVoice = [[NSMenuItem alloc] initWithTitle:@"自動選擇最佳系統語音（優先增強／高階）" action:@selector(menuSelectVoice:) keyEquivalent:@""];
