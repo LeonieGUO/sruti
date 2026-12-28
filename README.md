@@ -2,7 +2,7 @@
 
 **Local-first macOS voice assistant, context-aware Typeless dictation & Speak-to-Edit engine, voice cloning sidecar, multimodal CLI toolkit, and Finder Quick Actions — powered by Apple on-device Speech Recognition and Ollama Google Gemma 4 (`gemma4:e2b-it-q4_K_M`).**
 
-**Śruti**（梵文 *śruti*，「聽聞／所聞之言」）是一款為人文學者與開發者打造的 **100% 本機離線、零 API 費用** macOS 語音副駕與命令列工具箱：按一個快捷鍵直接開口說話，即可完成 **Typeless 情境聽寫潤飾、選中文字語音改寫（Speak-to-Edit）、語音對話、截圖轉 Markdown / LaTeX、離線德英中翻譯、書目轉 BibTeX、口述直存 Obsidian 讀書卡片**，並支援 **macOS 高音質音色／Apple 個人聲音／本機 MLX 零樣本音色克隆**，所有資料全程留在你的 Mac 本機。
+**Śruti**（梵文 *śruti*，「聽聞／所聞之言」）是一款為人文學者與開發者打造的 **100% 本機離線、零 API 費用** macOS 語音副駕與命令列工具箱：採用原生 **macOS Tahoe Apple Liquid Glass（液態玻璃）** 深淺自適應浮動介面，按一個快捷鍵直接開口說話，即可完成 **Typeless 情境聽寫潤飾、選中文字語音改寫（Speak-to-Edit）、個人詞典與語音片段展開、語音對話、截圖轉 Markdown / LaTeX、離線德英中翻譯、書目轉 BibTeX、口述直存 Obsidian 讀書卡片**，並支援 **零常駐記憶體句內中英德三語自動切換神經女聲（曉曉／Sonia／Seraphina）與可選本機 MLX 零樣本音色克隆**。
 
 ---
 
