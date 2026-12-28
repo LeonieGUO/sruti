@@ -493,7 +493,15 @@ def cmd_speak(args: argparse.Namespace) -> None:
     text = read_input_text(args.text)
     edge_bin = Path.home() / ".local" / "venvs" / "sruti-tts" / "bin" / "edge-tts"
     if edge_bin.is_file():
-        voice = args.voice or "zh-CN-XiaoxiaoNeural"
+        voice = args.voice
+        if not voice:
+            cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+            if cjk >= 2 or (text and cjk > len(text) / 6):
+                voice = "zh-CN-XiaoxiaoNeural"
+            elif re.search(r"[äöüßÄÖÜ]", text) or len(re.findall(r"\b(der|die|das|und|ist|nicht|mit|ein|eine|ich|wir|hallo|danke)\b", text.lower())) >= 2:
+                voice = "de-DE-SeraphinaMultilingualNeural"
+            else:
+                voice = "en-GB-SoniaNeural"
         pct = round((args.speed - 1.0) * 100)
         rate = f"{'+' if pct >= 0 else ''}{pct}%"
         tmp_txt = Path(tempfile.mkstemp(prefix="sruti_txt_", suffix=".txt")[1])

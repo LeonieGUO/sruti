@@ -37,7 +37,9 @@ static NSString *const kSrutiVoiceCloneSampleText =
 @property (nonatomic, assign) BOOL enableThinking;
 @property (nonatomic, assign) NSTimeInterval silenceTimeout; // 0 = manual stop
 @property (nonatomic, copy) NSString *voiceIdentifier;       // @"" = auto best
-@property (nonatomic, copy) NSString *edgeVoiceName;         // e.g. @"zh-CN-XiaoxiaoNeural"
+@property (nonatomic, copy) NSString *edgeVoiceName;         // Chinese: @"zh-CN-XiaoxiaoNeural"
+@property (nonatomic, copy) NSString *edgeVoiceEn;           // British English: @"en-GB-SoniaNeural"
+@property (nonatomic, copy) NSString *edgeVoiceDe;           // German: @"de-DE-SeraphinaMultilingualNeural"
 @property (nonatomic, readonly) NSString *edgeTTSBinaryPath;
 @property (nonatomic, assign) float speechRateMultiplier;    // 0.85 - 1.25
 @property (nonatomic, assign) BOOL useLocalVoiceClone;
@@ -155,6 +157,20 @@ static NSString *const kSrutiVoiceCloneSampleText =
 }
 - (void)setEdgeVoiceName:(NSString *)edgeVoiceName {
     [NSUserDefaults.standardUserDefaults setObject:(edgeVoiceName ?: @"") forKey:@"sruti.edgeVoice"];
+}
+- (NSString *)edgeVoiceEn {
+    NSString *v = [NSUserDefaults.standardUserDefaults stringForKey:@"sruti.edgeVoiceEn"];
+    return v.length > 0 ? v : @"en-GB-SoniaNeural";
+}
+- (void)setEdgeVoiceEn:(NSString *)edgeVoiceEn {
+    [NSUserDefaults.standardUserDefaults setObject:(edgeVoiceEn ?: @"en-GB-SoniaNeural") forKey:@"sruti.edgeVoiceEn"];
+}
+- (NSString *)edgeVoiceDe {
+    NSString *v = [NSUserDefaults.standardUserDefaults stringForKey:@"sruti.edgeVoiceDe"];
+    return v.length > 0 ? v : @"de-DE-SeraphinaMultilingualNeural";
+}
+- (void)setEdgeVoiceDe:(NSString *)edgeVoiceDe {
+    [NSUserDefaults.standardUserDefaults setObject:(edgeVoiceDe ?: @"de-DE-SeraphinaMultilingualNeural") forKey:@"sruti.edgeVoiceDe"];
 }
 - (float)speechRateMultiplier {
     id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.speechRate"];
@@ -1117,14 +1133,39 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 - (NSString *)detectLanguageCode:(NSString *)cleaned {
     NSUInteger cjk = 0;
+    BOOL hasGermanUmlaut = NO;
     for (NSUInteger i = 0; i < cleaned.length; i++) {
         unichar c = [cleaned characterAtIndex:i];
         if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+        if (c == 0x00E4 || c == 0x00F6 || c == 0x00FC || c == 0x00DF || c == 0x00C4 || c == 0x00D6 || c == 0x00DC) {
+            hasGermanUmlaut = YES;
+        }
     }
-    if (cjk > cleaned.length / 5) return @"zh";
+    if (cjk >= 2 || (cleaned.length > 0 && cjk > cleaned.length / 6)) return @"zh";
+    if (hasGermanUmlaut) return @"de";
+
+    NSSet<NSString *> *deWords = [NSSet setWithArray:@[
+        @"der", @"die", @"das", @"und", @"ist", @"nicht", @"mit", @"auf", @"ein", @"eine",
+        @"ich", @"sie", @"wir", @"von", @"zu", @"den", @"dem", @"des", @"sich", @"auch",
+        @"als", @"bei", @"aus", @"nach", @"oder", @"aber", @"hallo", @"danke", @"bitte",
+        @"sind", @"wird", @"haben", @"kann", @"wie", @"was", @"dies", @"diese", @"meine"
+    ]];
+    NSArray<NSString *> *tokens = [[cleaned.lowercaseString componentsSeparatedByCharactersInSet:NSCharacterSet.letterCharacterSet.invertedSet] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
+    NSUInteger deHits = 0;
+    for (NSString *tok in tokens) {
+        if ([deWords containsObject:tok]) deHits++;
+    }
     NSString *loc = SrutiConfig.shared.localeIdentifier;
-    if ([loc hasPrefix:@"de"]) return @"de";
+    if (deHits >= 2 || (deHits >= 1 && [loc hasPrefix:@"de"])) return @"de";
     return @"en";
+}
+
+- (NSString *)edgeVoiceForText:(NSString *)cleaned {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    NSString *lang = [self detectLanguageCode:cleaned];
+    if ([lang isEqualToString:@"de"]) return cfg.edgeVoiceDe;
+    if ([lang isEqualToString:@"en"]) return cfg.edgeVoiceEn;
+    return cfg.edgeVoiceName.length > 0 ? cfg.edgeVoiceName : @"zh-CN-XiaoxiaoNeural";
 }
 
 // MARK: Public speaking API (sentence-pipelined)
@@ -1244,7 +1285,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)startEdgeFetch:(NSString *)text {
     SrutiConfig *cfg = SrutiConfig.shared;
     NSString *bin = cfg.edgeTTSBinaryPath;
-    NSString *voice = cfg.edgeVoiceName;
+    NSString *voice = [self edgeVoiceForText:text];
     if (bin.length == 0 || voice.length == 0) {
         [self edgeFetchFailedWithText:text];
         return;
@@ -2008,20 +2049,22 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     btn.contentTintColor = listening ? NSColor.systemRedColor : nil;
 }
 
+- (NSString *)shortEdgeVoiceName:(NSString *)fullId {
+    if ([fullId containsString:@"Sonia"]) return @"Sonia";
+    if ([fullId containsString:@"Libby"]) return @"Libby";
+    if ([fullId containsString:@"Hollie"]) return @"Hollie";
+    if ([fullId containsString:@"Seraphina"]) return @"Seraphina";
+    if ([fullId containsString:@"Katja"]) return @"Katja";
+    if ([fullId containsString:@"Amala"]) return @"Amala";
+    return fullId;
+}
+
 - (NSString *)currentVoiceLabel {
     SrutiConfig *cfg = SrutiConfig.shared;
-    if (cfg.useLocalVoiceClone) {
-        return _voiceServerHealthy ? [NSString stringWithFormat:@"本機克隆 (%@)", _voiceServerEngine ?: @"MLX"] : @"本機克隆（未連線）";
-    }
     if (cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0) {
-        if ([cfg.edgeVoiceName isEqualToString:@"zh-CN-XiaoxiaoNeural"]) return @"曉曉 · 清晰女聲";
-        return cfg.edgeVoiceName;
+        return [NSString stringWithFormat:@"曉曉 · %@ · %@", [self shortEdgeVoiceName:cfg.edgeVoiceEn], [self shortEdgeVoiceName:cfg.edgeVoiceDe]];
     }
-    if (cfg.voiceIdentifier.length > 0) {
-        AVSpeechSynthesisVoice *v = [AVSpeechSynthesisVoice voiceWithIdentifier:cfg.voiceIdentifier];
-        if (v) return [NSString stringWithFormat:@"%@ (%@)", v.name, v.language];
-    }
-    return @"自動高音質系統語音";
+    return @"離線系統語音";
 }
 
 - (void)rebuildMenu {
@@ -2081,8 +2124,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSArray<NSArray<NSString *> *> *langs = @[
         @[@"zh-TW", @"繁體中文 (zh-TW)"],
         @[@"zh-CN", @"簡體中文 (zh-CN)"],
-        @[@"de-DE", @"Deutsch (de-DE)"],
-        @[@"en-US", @"English (en-US)"]
+        @[@"en-GB", @"English UK (en-GB)"],
+        @[@"de-DE", @"Deutsch (de-DE)"]
     ];
     for (NSArray<NSString *> *pair in langs) {
         NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:pair[1] action:@selector(menuSelectLocale:) keyEquivalent:@""];
@@ -2120,48 +2163,59 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    // Voice Timbre submenu
+    // Voice Timbre submenu (Clean trilingual neural female voices: Xiaoxiao ZH + British EN + German)
     NSMenu *voiceMenu = [[NSMenu alloc] init];
-    BOOL edgeActive = (!cfg.useLocalVoiceClone && cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0);
 
-    NSMenuItem *xiaoxiaoItem = [[NSMenuItem alloc] initWithTitle:@"曉曉 · 清晰明快神經女聲（0 記憶體 · 推薦）"
+    NSMenuItem *zhHdr = [[NSMenuItem alloc] initWithTitle:@"中文（固定 · 點擊試聽）" action:nil keyEquivalent:@""];
+    zhHdr.enabled = NO;
+    [voiceMenu addItem:zhHdr];
+
+    NSMenuItem *xiaoxiaoItem = [[NSMenuItem alloc] initWithTitle:@"曉曉 · 清晰明快女聲 (zh-CN)"
                                                           action:@selector(menuSelectEdgeVoice:) keyEquivalent:@""];
     xiaoxiaoItem.target = self;
     xiaoxiaoItem.representedObject = @"zh-CN-XiaoxiaoNeural";
-    xiaoxiaoItem.state = (edgeActive && [cfg.edgeVoiceName isEqualToString:@"zh-CN-XiaoxiaoNeural"]) ? NSControlStateValueOn : NSControlStateValueOff;
+    xiaoxiaoItem.state = NSControlStateValueOn;
     [voiceMenu addItem:xiaoxiaoItem];
-
-    NSMenuItem *testVoice = [[NSMenuItem alloc] initWithTitle:@"試聽目前語音音色" action:@selector(menuTestVoice) keyEquivalent:@""];
-    testVoice.target = self;
-    [voiceMenu addItem:testVoice];
 
     [voiceMenu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *autoVoice = [[NSMenuItem alloc] initWithTitle:@"自動選擇最佳離線系統語音（優先增強／高階）" action:@selector(menuSelectVoice:) keyEquivalent:@""];
-    autoVoice.target = self;
-    autoVoice.representedObject = @"";
-    autoVoice.state = (!cfg.useLocalVoiceClone && !edgeActive && cfg.voiceIdentifier.length == 0) ? NSControlStateValueOn : NSControlStateValueOff;
-    [voiceMenu addItem:autoVoice];
+    NSMenuItem *enHdr = [[NSMenuItem alloc] initWithTitle:@"英式英文（自動切換 · 點擊選用並試聽）" action:nil keyEquivalent:@""];
+    enHdr.enabled = NO;
+    [voiceMenu addItem:enHdr];
 
-    NSArray<AVSpeechSynthesisVoice *> *voices = [SrutiSpeaker curatedVoices];
-    NSUInteger maxShow = MIN(voices.count, (NSUInteger)22);
-    for (NSUInteger i = 0; i < maxShow; i++) {
-        AVSpeechSynthesisVoice *v = voices[i];
-        NSString *badge = [SrutiSpeaker qualityBadgeForVoice:v];
-        NSString *label = badge.length > 0
-            ? [NSString stringWithFormat:@"%@ (%@ · %@)", v.name, v.language, badge]
-            : [NSString stringWithFormat:@"%@ (%@)", v.name, v.language];
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:label action:@selector(menuSelectVoice:) keyEquivalent:@""];
+    NSArray<NSArray<NSString *> *> *enVoices = @[
+        @[@"en-GB-SoniaNeural",  @"Sonia · 標準英音清晰女聲（推薦）"],
+        @[@"en-GB-LibbyNeural",  @"Libby · 年輕輕快英音女聲"],
+        @[@"en-GB-HollieNeural", @"Hollie · 柔和現代英音女聲"]
+    ];
+    for (NSArray<NSString *> *pair in enVoices) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:pair[1] action:@selector(menuSelectEdgeEnVoice:) keyEquivalent:@""];
         it.target = self;
-        it.representedObject = v.identifier;
-        it.state = (!cfg.useLocalVoiceClone && !edgeActive && [cfg.voiceIdentifier isEqualToString:v.identifier]) ? NSControlStateValueOn : NSControlStateValueOff;
+        it.representedObject = pair[0];
+        it.state = [cfg.edgeVoiceEn isEqualToString:pair[0]] ? NSControlStateValueOn : NSControlStateValueOff;
         [voiceMenu addItem:it];
     }
 
     [voiceMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *dlVoices = [[NSMenuItem alloc] initWithTitle:@"打開「系統設定 → 輔助使用」管理系統語音…" action:@selector(menuOpenVoiceSettings) keyEquivalent:@""];
-    dlVoices.target = self;
-    [voiceMenu addItem:dlVoices];
+
+    NSMenuItem *deHdr = [[NSMenuItem alloc] initWithTitle:@"德語（自動切換 · 點擊選用並試聽）" action:nil keyEquivalent:@""];
+    deHdr.enabled = NO;
+    [voiceMenu addItem:deHdr];
+
+    NSArray<NSArray<NSString *> *> *deVoices = @[
+        @[@"de-DE-SeraphinaMultilingualNeural", @"Seraphina · 新一代多語自然女聲（推薦）"],
+        @[@"de-DE-KatjaNeural",                 @"Katja · 播音級清晰明快女聲"],
+        @[@"de-DE-AmalaNeural",                 @"Amala · 輕快自然日常女聲"]
+    ];
+    for (NSArray<NSString *> *pair in deVoices) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:pair[1] action:@selector(menuSelectEdgeDeVoice:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = pair[0];
+        it.state = [cfg.edgeVoiceDe isEqualToString:pair[0]] ? NSControlStateValueOn : NSControlStateValueOff;
+        [voiceMenu addItem:it];
+    }
+
+    [voiceMenu addItem:[NSMenuItem separatorItem]];
 
     // Speech Rate submenu inside voice menu
     NSMenu *rateMenu = [[NSMenu alloc] init];
@@ -2884,7 +2938,29 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         SrutiConfig.shared.useLocalVoiceClone = NO;
         SrutiConfig.shared.edgeVoiceName = sender.representedObject;
         [self rebuildMenu];
-        [_speaker speak:[SrutiSpeaker testPhraseForCurrentVoice]];
+        [_speaker speak:@"你好，我是曉曉，現在由我為你清晰明快地朗讀中文回覆。"];
+    }
+}
+- (void)menuSelectEdgeEnVoice:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        [_speech cancel];
+        [self updateStatusIconListening:NO];
+        SrutiConfig.shared.useLocalVoiceClone = NO;
+        SrutiConfig.shared.edgeVoiceName = @"zh-CN-XiaoxiaoNeural";
+        SrutiConfig.shared.edgeVoiceEn = sender.representedObject;
+        [self rebuildMenu];
+        [_speaker speak:@"Hello, this is your British English voice in Sruti. Clear, crisp, and ready to help."];
+    }
+}
+- (void)menuSelectEdgeDeVoice:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        [_speech cancel];
+        [self updateStatusIconListening:NO];
+        SrutiConfig.shared.useLocalVoiceClone = NO;
+        SrutiConfig.shared.edgeVoiceName = @"zh-CN-XiaoxiaoNeural";
+        SrutiConfig.shared.edgeVoiceDe = sender.representedObject;
+        [self rebuildMenu];
+        [_speaker speak:@"Hallo, dies ist deine deutsche Stimme in Sruti. Klar, natürlich und jederzeit einsatzbereit."];
     }
 }
 - (void)menuSelectVoice:(NSMenuItem *)sender {
