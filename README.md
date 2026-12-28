@@ -6,7 +6,7 @@
 
 **Local-first macOS voice assistant, context-aware Typeless dictation & Speak-to-Edit engine, voice cloning sidecar, multimodal CLI toolkit, and Finder Quick Actions — powered by Apple on-device Speech Recognition and Ollama Google Gemma 4 (`gemma4:e2b-it-q4_K_M`).**
 
-**Śruti**（梵文 *śruti*，「聽聞／所聞之言」）是一款為人文學者與開發者打造的 **100% 本機離線、零 API 費用** macOS 語音副駕與命令列工具箱：採用原生 **macOS Tahoe Apple Liquid Glass（液態玻璃）** 深淺自適應浮動介面，按一個快捷鍵直接開口說話，即可完成 **Typeless 情境聽寫潤飾、選中文字語音改寫（Speak-to-Edit）、個人詞典與語音片段展開、語音對話、截圖轉 Markdown / LaTeX、離線德英中翻譯、書目轉 BibTeX、口述直存 Obsidian 讀書卡片**，並支援 **零常駐記憶體句內中英德三語自動切換神經女聲（曉曉／Sonia／Seraphina）與可選本機 MLX 零樣本音色克隆**。
+**Śruti**（梵文 *śruti*，「聽聞／所聞之言」）是一款為人文學者與開發者打造的 **100% 本機離線、零 API 費用** macOS 語音副駕與命令列工具箱：採用原生 **macOS Tahoe Apple Liquid Glass（液態玻璃）** 深淺自適應浮動介面，支援 **類 Siri 免鍵盤語音喚醒（「Hi Śruti」→ 語音詢問「我在，請問要做什麼？」自動接聽，亦支援一句話直達指令）**，或按一個快捷鍵直接開口說話，即可完成 **Typeless 情境聽寫潤飾、選中文字語音改寫（Speak-to-Edit）、個人詞典與語音片段展開、語音對話、截圖轉 Markdown / LaTeX、離線德英中翻譯、書目轉 BibTeX、口述直存 Obsidian 讀書卡片**，並支援 **零常駐記憶體句內中英德三語自動切換神經女聲（曉曉／Sonia／Seraphina）與可選本機 MLX 零樣本音色克隆**。
 
 ---
 
@@ -14,7 +14,12 @@
 
 - **Native macOS Tahoe Liquid Glass App (`Śruti.app`, Apple Silicon native binary)**
   - Written in zero-dependency Objective-C (ARC) with AppKit, Apple Speech Framework, AVFoundation, QuartzCore, Accessibility API, and Carbon global hotkeys.
-  - **Authentic Apple Liquid Glass Design**: non-activating floating HUD (`NSPanel`) powered natively by macOS Tahoe's `NSGlassEffectView` & `NSGlassEffectContainerView` (with graceful `NSVisualEffectView` continuous-squircle fallback on macOS 13–15), full **adaptive Light & Dark system appearance**, concentric corner radii, interactive glass capsule toolbar buttons, segmented mode switcher, Spotlight-style capsule input field, live **acoustic waveform visualizer**, macOS Tahoe SF Symbol menu bar icons, and a Liquid Glass squircle app icon — never steals cursor focus from Word, Obsidian, or browsers.
+  - **Authentic Apple Liquid Glass Design**: non-activating floating HUD (`NSPanel`) powered natively by macOS Tahoe's `NSGlassEffectView` & `NSGlassEffectContainerView` (with graceful `NSVisualEffectView` continuous-squircle fallback on macOS 13–15), full **adaptive Light & Dark system appearance**, concentric corner radii, interactive glass capsule toolbar buttons, segmented mode switcher, Spotlight-style capsule input field, live **acoustic waveform visualizer**, macOS Tahoe SF Symbol menu bar icons, and a custom obsidian-and-gold lotus-microphone Liquid Glass app icon — never steals cursor focus from Word, Obsidian, or browsers.
+  - **Siri-Style Hands-Free Wake Word (`"Hi Śruti"`, 100% On-Device)**:
+    - Toggle **語音喚醒** in the menu bar to listen locally via Apple on-device Speech Recognition (rolling 45s zero-stutter cycles, automatic pause while speaking to prevent echo/self-triggering).
+    - **Two-step Siri flow**: say **"Hi Śruti"** → Śruti immediately pops up the Liquid Glass HUD, responds with a 0 ms cached neural voice greeting (*「我在，請問要做什麼？」* / *"I'm here. What can I do for you?"* / *"Ich bin da. Womit kann ich helfen?"*), and automatically opens the mic for your command.
+    - **One-shot flow**: say **"Hi Śruti，把剪貼簿翻成德文"** in a single breath to execute immediately without waiting.
+    - Supports preset (`Hi Śruti`, `Hey Śruti`, `嗨 Śruti`) or custom wake phrases, plus hands-free voice toggle (*「關閉喚醒」*).
   - **Context-Aware Typeless Dictation (`⌥⇧ Space`)**:
     - Automatically detects the active app (**Email / Chat / Academic Writing / Code & Terminal**) and adapts tone & formatting dynamically.
     - Strips spoken filler words, handles **mid-sentence self-corrections** (e.g. *"三點…不對改四點"* → keeps only *"四點"*), and formats spoken lists into clean bullet points.
@@ -52,6 +57,7 @@
 | **`⌥ ⇧ Space`** | Context-aware Typeless dictation: speak → auto-edit & format → auto-paste (restores clipboard) |
 | **`⌥ E`** | **Speak-to-Edit**: voice-rewrite, translate, or query currently selected text in any app |
 | **`⌥ ⌘ Space`** | Toggle floating HUD panel (supports typing in quiet libraries) |
+| **`"Hi Śruti"`** *(hands-free)* | On-device Siri-style wake word: instant greeting (*「我在，請問要做什麼？」*) → auto-listen, or speak a full command in one breath |
 
 ---
 
