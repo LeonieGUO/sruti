@@ -19,9 +19,11 @@
     - Select text in any app, press `⌥ E`, and speak an instruction (*"縮短一點"*, *"改正式一點"*, *"翻成德文"*, *"解釋這段"*) to rewrite in-place or query directly.
   - **Personal Dictionary & Instant Voice Snippets (`~/.config/sruti/dictionary.json`)**:
     - Custom vocabulary terms are injected into both Apple Speech `contextualStrings` and Gemma 4 prompts for accurate philological/technical spelling, alongside exact `replacements` and zero-latency `snippets` expansion.
-  - **Flexible Voice Timbres (Zero Idle RAM)**:
-    - **Xiaoxiao Neural Voice (`zh-CN-XiaoxiaoNeural`, Recommended)**: Crisp, natural Mandarin female neural voice via lightweight `edge-tts` (~22 MB venv, **0 MB idle RAM**, zero background daemon, sentence-pipelined prefetch playback, automatic offline fallback).
-    - **macOS Native Offline Voice Picker**: choose among installed `zh-TW` / `zh-CN` / `de-DE` / `en-US` voices (auto-preferring **Premium / Enhanced / Siri** neural voices) with adjustable speech rate.
+  - **Trilingual Neural Female Voices (Zero Idle RAM)**:
+    - Automatically switches by reply language via lightweight `edge-tts` (~22 MB venv, **0 MB idle RAM**, zero background daemon, pipelined prefetch playback, automatic offline fallback):
+      - **Chinese**: **Xiaoxiao (`zh-CN-XiaoxiaoNeural`)**
+      - **British English**: **Sonia (`en-GB-SoniaNeural`)** / **Libby** / **Hollie**
+      - **German**: **Seraphina (`de-DE-SeraphinaMultilingualNeural`)** / **Katja** / **Amala**
   - **Smart Voice Intent Router**: understands natural voice commands (clipboard translation/polishing/BibTeX, clipboard screenshot vision OCR/LaTeX, saving voice notes to Obsidian `Inbox/`, launching local apps) as well as multi-turn local chat.
 - **Zero-Dependency CLI Toolkit (`cli/sruti`, symlinked as `sruti` & `gemma`)**
   - `sruti "question"` / `sruti chat` — offline Q&A & multi-turn chat (with `/img <path>` vision support)
