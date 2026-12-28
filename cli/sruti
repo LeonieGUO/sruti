@@ -15,6 +15,7 @@ Usage:
   sruti bib [text|file] [--copy]      Convert messy references into clean BibTeX
   sruti note <file> [--save]          Generate structured Obsidian reading note from PDF/MD/TXT
   sruti batch <dir> [--out index.md]  Batch-classify and summarize a folder of documents
+  sruti speak [text]                  Speak text via local MLX voice clone server (fallback: macOS say)
 
 Global flags:
   --think        Enable Gemma 4 reasoning mode (off by default for instant speed)
@@ -488,8 +489,42 @@ def cmd_chat(args: argparse.Namespace) -> None:
         history.append({"role": "assistant", "content": reply})
 
 
+def cmd_speak(args: argparse.Namespace) -> None:
+    text = read_input_text(args.text)
+    voice_url = os.environ.get("SRUTI_VOICE_URL", "http://127.0.0.1:11435").rstrip("/")
+    payload: dict = {"input": text, "speed": args.speed}
+    if args.voice:
+        payload["voice"] = args.voice
+    req = urllib.request.Request(
+        f"{voice_url}/v1/audio/speech",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            wav_data = resp.read()
+        if args.out:
+            out_path = Path(args.out).expanduser()
+            out_path.write_bytes(wav_data)
+            sys.stderr.write(f"[已寫入音訊] {out_path}\n")
+        else:
+            tmp = Path(tempfile.mkstemp(prefix="sruti_tts_", suffix=".wav")[1])
+            try:
+                tmp.write_bytes(wav_data)
+                subprocess.run(["afplay", str(tmp)], check=False)
+            finally:
+                tmp.unlink(missing_ok=True)
+    except Exception:
+        cmd = ["say"]
+        if args.voice:
+            cmd += ["-v", args.voice]
+        cmd.append(text)
+        subprocess.run(cmd, check=False)
+
+
 def main() -> None:
-    known_cmds = {"ocr", "tr", "polish", "bib", "note", "batch", "chat", "-h", "--help"}
+    known_cmds = {"ocr", "tr", "polish", "bib", "note", "batch", "chat", "speak", "-h", "--help"}
     if len(sys.argv) > 1 and sys.argv[1] not in known_cmds and not sys.argv[1].startswith("-"):
         prompt = " ".join(sys.argv[1:])
         ollama_chat(
@@ -550,6 +585,12 @@ def main() -> None:
 
     p_chat = sub.add_parser("chat", parents=[parent], help="多輪離線對話（支援 /img 附加圖片）")
     p_chat.set_defaults(func=cmd_chat)
+
+    p_spk = sub.add_parser("speak", parents=[parent], help="透過本機克隆語音服務（或 macOS say）朗讀文字")
+    p_spk.add_argument("text", nargs="?", help="文字或檔案路徑（省略則讀剪貼簿）")
+    p_spk.add_argument("--voice", default="", help="指定音色名稱")
+    p_spk.add_argument("--speed", type=float, default=1.0, help="語速倍率（預設 1.0）")
+    p_spk.set_defaults(func=cmd_speak)
 
     args = parser.parse_args()
     if not args.cmd:
