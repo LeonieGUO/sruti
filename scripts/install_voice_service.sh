@@ -35,6 +35,7 @@ cat > "$PLIST" <<EOF
         <string>${ROOT_DIR}/scripts/voice_server.py</string>
         <string>--mode</string><string>clone</string>
         <string>--model</string><string>${MODEL}</string>
+        <string>--preload</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -51,6 +52,11 @@ cat > "$PLIST" <<EOF
 EOF
 
 launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# bootout is asynchronous; retry bootstrap until the old job is gone
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then break; fi
+  sleep 1
+done
+launchctl print "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || { echo "Failed to start ${LABEL}"; exit 1; }
 echo "Installed & started ${LABEL} (model: ${MODEL})"
 echo "Logs: ${LOG_DIR}/voice_server.log"

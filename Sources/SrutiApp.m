@@ -949,7 +949,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 // MARK: - Multi-Backend Voice Speaker (macOS Enhanced/Personal Voice + Local MLX Voice Clone)
 
-@interface SrutiSpeaker : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate>
+@interface SrutiSpeaker : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate, NSURLSessionDataDelegate>
 @property (nonatomic, copy) void (^onStateChange)(BOOL speaking);
 @property (nonatomic, copy) void (^onNotice)(NSString *notice);
 + (NSArray<AVSpeechSynthesisVoice *> *)curatedVoices;
@@ -965,6 +965,18 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     AVSpeechSynthesizer *_synth;
     AVAudioPlayer *_player;
     NSURLSessionDataTask *_ttsTask;
+    // Streaming clone playback (PCM16 mono 24 kHz -> AVAudioPlayerNode)
+    NSURLSession *_streamSession;
+    NSURLSessionDataTask *_streamTask;
+    AVAudioEngine *_streamEngine;
+    AVAudioPlayerNode *_streamNode;
+    AVAudioFormat *_streamFormat;
+    NSMutableData *_pcmCarry;
+    NSString *_streamText;
+    NSUInteger _streamGeneration;
+    NSInteger _pendingBuffers;
+    BOOL _streamGotAudio;
+    BOOL _streamFinished;
 }
 
 - (instancetype)init {
@@ -1083,6 +1095,141 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)speakWithLocalCloneServer:(NSString *)cleaned {
+    [self startStreamingClone:cleaned];
+}
+
+// MARK: Streaming clone playback
+
+- (void)startStreamingClone:(NSString *)cleaned {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v1/audio/speech/stream", cfg.voiceServerBaseURL]];
+    NSMutableDictionary *payload = [@{ @"input": cleaned, @"speed": @(cfg.speechRateMultiplier), @"interval": @0.8 } mutableCopy];
+    if ([NSFileManager.defaultManager fileExistsAtPath:cfg.voiceCloneWavURL.path]) {
+        payload[@"ref_audio"] = cfg.voiceCloneWavURL.path;
+        NSString *refTxt = [NSString stringWithContentsOfURL:cfg.voiceCloneTextURL encoding:NSUTF8StringEncoding error:nil];
+        if (refTxt.length > 0) payload[@"ref_text"] = [refTxt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30.0];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+
+    _streamGeneration++;
+    _streamText = cleaned;
+    _pcmCarry = [NSMutableData data];
+    _pendingBuffers = 0;
+    _streamGotAudio = NO;
+    _streamFinished = NO;
+
+    _streamFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:24000 channels:1 interleaved:NO];
+    _streamEngine = [[AVAudioEngine alloc] init];
+    _streamNode = [[AVAudioPlayerNode alloc] init];
+    [_streamEngine attachNode:_streamNode];
+    [_streamEngine connect:_streamNode to:_streamEngine.mainMixerNode format:_streamFormat];
+    NSError *err = nil;
+    if (![_streamEngine startAndReturnError:&err]) {
+        [self teardownStream];
+        [self speakWithSystemVoice:cleaned];
+        return;
+    }
+    [_streamNode play];
+    if (self.onStateChange) self.onStateChange(YES);
+
+    if (!_streamSession) {
+        NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        c.timeoutIntervalForRequest = 30.0;
+        c.timeoutIntervalForResource = 600.0;
+        _streamSession = [NSURLSession sessionWithConfiguration:c delegate:self delegateQueue:NSOperationQueue.mainQueue];
+    }
+    _streamTask = [_streamSession dataTaskWithRequest:req];
+    _streamTask.taskDescription = [NSString stringWithFormat:@"%lu", (unsigned long)_streamGeneration];
+    [_streamTask resume];
+}
+
+- (BOOL)isCurrentStreamTask:(NSURLSessionTask *)task {
+    return task == _streamTask && [task.taskDescription isEqualToString:[NSString stringWithFormat:@"%lu", (unsigned long)_streamGeneration]];
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    (void)session;
+    NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+    if (![self isCurrentStreamTask:dataTask] || http.statusCode != 200) {
+        completionHandler(NSURLSessionResponseCancel);
+        if ([self isCurrentStreamTask:dataTask]) [self streamFailedFallback];
+        return;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    (void)session;
+    if (![self isCurrentStreamTask:dataTask] || !_streamNode) return;
+    [_pcmCarry appendData:data];
+    NSUInteger usable = _pcmCarry.length & ~(NSUInteger)1; // whole int16 samples only
+    if (usable < 2) return;
+    AVAudioFrameCount frames = (AVAudioFrameCount)(usable / 2);
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_streamFormat frameCapacity:frames];
+    buf.frameLength = frames;
+    const int16_t *src = (const int16_t *)_pcmCarry.bytes;
+    float *dst = buf.floatChannelData[0];
+    for (AVAudioFrameCount i = 0; i < frames; i++) dst[i] = (float)src[i] / 32768.0f;
+    [_pcmCarry replaceBytesInRange:NSMakeRange(0, usable) withBytes:NULL length:0];
+
+    _streamGotAudio = YES;
+    _pendingBuffers++;
+    NSUInteger gen = _streamGeneration;
+    __weak typeof(self) ws = self;
+    [_streamNode scheduleBuffer:buf completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (!s || gen != s->_streamGeneration) return;
+            s->_pendingBuffers--;
+            [s finishStreamIfDone];
+        });
+    }];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    (void)session;
+    if (![self isCurrentStreamTask:task]) return;
+    if (error && error.code == NSURLErrorCancelled) return;
+    if (!_streamGotAudio) {
+        [self streamFailedFallback];
+        return;
+    }
+    _streamFinished = YES;
+    [self finishStreamIfDone];
+}
+
+- (void)finishStreamIfDone {
+    if (_streamFinished && _pendingBuffers <= 0 && _streamNode) {
+        [self teardownStream];
+        if (self.onStateChange) self.onStateChange(NO);
+    }
+}
+
+- (void)streamFailedFallback {
+    NSString *text = _streamText;
+    [self teardownStream];
+    if (self.onNotice) self.onNotice(@"本機克隆語音服務無回應，已自動改用系統語音朗讀");
+    if (text.length > 0) [self speakWithSystemVoice:text];
+}
+
+- (void)teardownStream {
+    _streamGeneration++;
+    [_streamTask cancel];
+    _streamTask = nil;
+    if (_streamNode) [_streamNode stop];
+    if (_streamEngine.isRunning) [_streamEngine stop];
+    _streamNode = nil;
+    _streamEngine = nil;
+    _pcmCarry = nil;
+    _pendingBuffers = 0;
+    _streamFinished = NO;
+}
+
+- (void)legacySpeakWithLocalCloneServer:(NSString *)cleaned {
     SrutiConfig *cfg = SrutiConfig.shared;
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v1/audio/speech", cfg.voiceServerBaseURL]];
     NSMutableDictionary *payload = [@{
@@ -1195,6 +1342,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)stop {
+    [self teardownStream];
     [_ttsTask cancel];
     _ttsTask = nil;
     if (_player.isPlaying) [_player stop];
