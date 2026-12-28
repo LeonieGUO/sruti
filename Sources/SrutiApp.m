@@ -37,6 +37,8 @@ static NSString *const kSrutiVoiceCloneSampleText =
 @property (nonatomic, assign) BOOL enableThinking;
 @property (nonatomic, assign) NSTimeInterval silenceTimeout; // 0 = manual stop
 @property (nonatomic, copy) NSString *voiceIdentifier;       // @"" = auto best
+@property (nonatomic, copy) NSString *edgeVoiceName;         // e.g. @"zh-CN-XiaoxiaoNeural"
+@property (nonatomic, readonly) NSString *edgeTTSBinaryPath;
 @property (nonatomic, assign) float speechRateMultiplier;    // 0.85 - 1.25
 @property (nonatomic, assign) BOOL useLocalVoiceClone;
 @property (nonatomic, readonly) NSURL *obsidianInboxURL;
@@ -131,6 +133,28 @@ static NSString *const kSrutiVoiceCloneSampleText =
 }
 - (void)setVoiceIdentifier:(NSString *)voiceIdentifier {
     [NSUserDefaults.standardUserDefaults setObject:(voiceIdentifier ?: @"") forKey:@"sruti.voiceId"];
+}
+- (NSString *)edgeTTSBinaryPath {
+    NSString *env = NSProcessInfo.processInfo.environment[@"SRUTI_EDGE_TTS_BIN"];
+    if (env.length > 0 && [NSFileManager.defaultManager isExecutableFileAtPath:env]) return env;
+    NSString *home = NSFileManager.defaultManager.homeDirectoryForCurrentUser.path;
+    NSArray<NSString *> *candidates = @[
+        [home stringByAppendingPathComponent:@".local/venvs/sruti-tts/bin/edge-tts"],
+        @"/opt/homebrew/bin/edge-tts",
+        @"/usr/local/bin/edge-tts"
+    ];
+    for (NSString *p in candidates) {
+        if ([NSFileManager.defaultManager isExecutableFileAtPath:p]) return p;
+    }
+    return @"";
+}
+- (NSString *)edgeVoiceName {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.edgeVoice"];
+    if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+    return self.edgeTTSBinaryPath.length > 0 ? @"zh-CN-XiaoxiaoNeural" : @"";
+}
+- (void)setEdgeVoiceName:(NSString *)edgeVoiceName {
+    [NSUserDefaults.standardUserDefaults setObject:(edgeVoiceName ?: @"") forKey:@"sruti.edgeVoice"];
 }
 - (float)speechRateMultiplier {
     id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.speechRate"];
@@ -985,6 +1009,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSMutableString *_textBuffer;
     NSMutableArray<NSString *> *_sentenceQueue;
     NSMutableSet<AVSpeechUtterance *> *_liveUtterances;
+    // Edge neural TTS (zero-daemon, zero idle RAM, pipelined MP3 prefetch)
+    NSMutableArray<NSData *> *_edgeAudioQueue;
+    NSTask *_edgeTask;
+    BOOL _edgeFetching;
+    BOOL _useEdge;
     NSUInteger _cloneRequestsStarted;
     BOOL _utteranceOpen;
     BOOL _useClone;
@@ -1015,8 +1044,12 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 + (NSString *)testPhraseForCurrentVoice {
-    if (!SrutiConfig.shared.useLocalVoiceClone && SrutiConfig.shared.voiceIdentifier.length > 0) {
-        AVSpeechSynthesisVoice *v = [AVSpeechSynthesisVoice voiceWithIdentifier:SrutiConfig.shared.voiceIdentifier];
+    SrutiConfig *cfg = SrutiConfig.shared;
+    if (!cfg.useLocalVoiceClone && cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0) {
+        return @"你好，我是曉曉，現在由我為你清晰明快地朗讀回覆。";
+    }
+    if (!cfg.useLocalVoiceClone && cfg.voiceIdentifier.length > 0) {
+        AVSpeechSynthesisVoice *v = [AVSpeechSynthesisVoice voiceWithIdentifier:cfg.voiceIdentifier];
         if (v) {
             if ([v.language hasPrefix:@"en"]) return @"Hello, this is your selected voice in Sruti, ready for offline assistance.";
             if ([v.language hasPrefix:@"de"]) return @"Hallo, dies ist deine gewählte Stimme in Sruti.";
@@ -1104,10 +1137,13 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 - (void)beginUtterance {
     [self stop];
+    SrutiConfig *cfg = SrutiConfig.shared;
     _utteranceOpen = YES;
-    _useClone = SrutiConfig.shared.useLocalVoiceClone;
+    _useClone = cfg.useLocalVoiceClone;
+    _useEdge = (!_useClone && cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0);
     _textBuffer = [NSMutableString string];
     _sentenceQueue = [NSMutableArray array];
+    _edgeAudioQueue = [NSMutableArray array];
     _spokeFirst = NO;
     _cloneRequestsStarted = 0;
 }
@@ -1165,7 +1201,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     if ([s rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet].location == NSNotFound) return;
     if (!_spokeFirst && self.onStateChange) self.onStateChange(YES);
     _spokeFirst = YES;
-    if (_useClone) {
+    if (_useClone || _useEdge) {
         [_sentenceQueue addObject:s];
         [self pumpQueue];
     } else {
@@ -1173,9 +1209,24 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }
 }
 
-// MARK: Streaming clone playback (one continuous player, one request in flight)
+// MARK: Streaming clone & Edge neural TTS playback
 
 - (void)pumpQueue {
+    if (_useEdge) {
+        [self playNextEdgeClipIfIdle];
+        if (_edgeFetching || _sentenceQueue.count == 0) return;
+        NSMutableString *batch = [NSMutableString stringWithString:_sentenceQueue.firstObject];
+        [_sentenceQueue removeObjectAtIndex:0];
+        if (_cloneRequestsStarted > 0) {
+            while (_sentenceQueue.count > 0 && batch.length + _sentenceQueue.firstObject.length <= 160) {
+                [batch appendString:_sentenceQueue.firstObject];
+                [_sentenceQueue removeObjectAtIndex:0];
+            }
+        }
+        _cloneRequestsStarted++;
+        [self startEdgeFetch:batch];
+        return;
+    }
     if (!_useClone || _requestInFlight || _sentenceQueue.count == 0) return;
     NSMutableString *batch = [NSMutableString stringWithString:_sentenceQueue.firstObject];
     [_sentenceQueue removeObjectAtIndex:0];
@@ -1188,6 +1239,92 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }
     _cloneRequestsStarted++;
     [self startCloneRequest:batch];
+}
+
+- (void)startEdgeFetch:(NSString *)text {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    NSString *bin = cfg.edgeTTSBinaryPath;
+    NSString *voice = cfg.edgeVoiceName;
+    if (bin.length == 0 || voice.length == 0) {
+        [self edgeFetchFailedWithText:text];
+        return;
+    }
+    int pct = (int)lroundf((cfg.speechRateMultiplier - 1.0f) * 100.0f);
+    NSString *rateArg = [NSString stringWithFormat:@"%@%d%%", (pct >= 0 ? @"+" : @""), pct];
+    NSUInteger gen = _streamGeneration;
+    _edgeFetching = YES;
+
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *uid = NSUUID.UUID.UUIDString;
+        NSString *txtPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_%@.txt", uid]];
+        NSString *mp3Path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_%@.mp3", uid]];
+        [text writeToFile:txtPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:bin];
+        task.arguments = @[@"--no-progress", @"--voice", voice, @"--rate", rateArg, @"--file", txtPath, @"--write-media", mp3Path];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (s && gen == s->_streamGeneration) s->_edgeTask = task;
+        });
+
+        NSError *launchErr = nil;
+        NSData *mp3Data = nil;
+        if ([task launchAndReturnError:&launchErr]) {
+            [task waitUntilExit];
+            if (task.terminationStatus == 0) {
+                mp3Data = [NSData dataWithContentsOfFile:mp3Path];
+            }
+        }
+        [NSFileManager.defaultManager removeItemAtPath:txtPath error:nil];
+        [NSFileManager.defaultManager removeItemAtPath:mp3Path error:nil];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (!s || gen != s->_streamGeneration) return;
+            s->_edgeTask = nil;
+            s->_edgeFetching = NO;
+            if (mp3Data.length > 200) {
+                [s->_edgeAudioQueue addObject:mp3Data];
+                [s playNextEdgeClipIfIdle];
+                [s pumpQueue];
+                [s finishIfDone];
+            } else {
+                [s edgeFetchFailedWithText:text];
+            }
+        });
+    });
+}
+
+- (void)playNextEdgeClipIfIdle {
+    if (_player || _edgeAudioQueue.count == 0) return;
+    NSData *clip = _edgeAudioQueue.firstObject;
+    [_edgeAudioQueue removeObjectAtIndex:0];
+    NSError *err = nil;
+    _player = [[AVAudioPlayer alloc] initWithData:clip error:&err];
+    if (!_player || err) {
+        _player = nil;
+        [self playNextEdgeClipIfIdle];
+        [self finishIfDone];
+        return;
+    }
+    _player.delegate = self;
+    [_player prepareToPlay];
+    [_player play];
+}
+
+- (void)edgeFetchFailedWithText:(NSString *)text {
+    _edgeFetching = NO;
+    _useEdge = NO;
+    if (self.onNotice) self.onNotice(@"網路語音暫無法連線，已自動改用離線系統語音");
+    if (text.length > 0) [self speakWithSystemVoice:text];
+    for (NSString *rest in _sentenceQueue) [self speakWithSystemVoice:rest];
+    [_sentenceQueue removeAllObjects];
+    [self finishIfDone];
 }
 
 - (BOOL)ensureStreamEngine {
@@ -1313,7 +1450,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)finishIfDone {
-    if (_utteranceOpen || _requestInFlight || _sentenceQueue.count > 0 || _pendingBuffers > 0 || _liveUtterances.count > 0) return;
+    if (_utteranceOpen || _requestInFlight || _edgeFetching || _sentenceQueue.count > 0 || _edgeAudioQueue.count > 0 || _player != nil || _pendingBuffers > 0 || _liveUtterances.count > 0) return;
     if (_streamEngine) [self teardownStream];
     if (self.onStateChange) self.onStateChange(NO);
 }
@@ -1400,7 +1537,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)stop {
     _utteranceOpen = NO;
     [_sentenceQueue removeAllObjects];
+    [_edgeAudioQueue removeAllObjects];
     _textBuffer = nil;
+    _edgeFetching = NO;
+    if (_edgeTask.isRunning) [_edgeTask terminate];
+    _edgeTask = nil;
     [self teardownStream];
     [_liveUtterances removeAllObjects];
     [_ttsTask cancel];
@@ -1433,7 +1574,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     (void)player; (void)flag;
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_player = nil;
-        if (self.onStateChange) self.onStateChange(NO);
+        [self playNextEdgeClipIfIdle];
+        [self pumpQueue];
+        [self finishIfDone];
     });
 }
 @end
@@ -1870,6 +2013,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     if (cfg.useLocalVoiceClone) {
         return _voiceServerHealthy ? [NSString stringWithFormat:@"本機克隆 (%@)", _voiceServerEngine ?: @"MLX"] : @"本機克隆（未連線）";
     }
+    if (cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0) {
+        if ([cfg.edgeVoiceName isEqualToString:@"zh-CN-XiaoxiaoNeural"]) return @"曉曉 · 清晰女聲";
+        return cfg.edgeVoiceName;
+    }
     if (cfg.voiceIdentifier.length > 0) {
         AVSpeechSynthesisVoice *v = [AVSpeechSynthesisVoice voiceWithIdentifier:cfg.voiceIdentifier];
         if (v) return [NSString stringWithFormat:@"%@ (%@)", v.name, v.language];
@@ -1973,22 +2120,16 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    // Voice Timbre & Cloning submenu
+    // Voice Timbre submenu
     NSMenu *voiceMenu = [[NSMenu alloc] init];
+    BOOL edgeActive = (!cfg.useLocalVoiceClone && cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0);
 
-    NSMenuItem *cloneToggle = [[NSMenuItem alloc] initWithTitle:(_voiceServerHealthy
-        ? [NSString stringWithFormat:@"● 使用本機開源音色克隆 (%@)", _voiceServerEngine ?: @"MLX"]
-        : @"○ 使用本機開源音色克隆 (MLX Qwen3-TTS / F5-TTS)")
-        action:@selector(menuToggleLocalClone) keyEquivalent:@""];
-    cloneToggle.target = self;
-    cloneToggle.state = cfg.useLocalVoiceClone ? NSControlStateValueOn : NSControlStateValueOff;
-    [voiceMenu addItem:cloneToggle];
-
-    BOOL hasRef = [NSFileManager.defaultManager fileExistsAtPath:cfg.voiceCloneWavURL.path];
-    NSMenuItem *recSample = [[NSMenuItem alloc] initWithTitle:(hasRef ? @"重新錄製我的聲音樣本（8 秒 · 已錄製）" : @"錄製我的聲音樣本（8 秒克隆用）")
-                                                       action:@selector(menuRecordVoiceSample) keyEquivalent:@""];
-    recSample.target = self;
-    [voiceMenu addItem:recSample];
+    NSMenuItem *xiaoxiaoItem = [[NSMenuItem alloc] initWithTitle:@"曉曉 · 清晰明快神經女聲（0 記憶體 · 推薦）"
+                                                          action:@selector(menuSelectEdgeVoice:) keyEquivalent:@""];
+    xiaoxiaoItem.target = self;
+    xiaoxiaoItem.representedObject = @"zh-CN-XiaoxiaoNeural";
+    xiaoxiaoItem.state = (edgeActive && [cfg.edgeVoiceName isEqualToString:@"zh-CN-XiaoxiaoNeural"]) ? NSControlStateValueOn : NSControlStateValueOff;
+    [voiceMenu addItem:xiaoxiaoItem];
 
     NSMenuItem *testVoice = [[NSMenuItem alloc] initWithTitle:@"試聽目前語音音色" action:@selector(menuTestVoice) keyEquivalent:@""];
     testVoice.target = self;
@@ -1996,35 +2137,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     [voiceMenu addItem:[NSMenuItem separatorItem]];
 
-    // Apple Personal Voice authorization
-    if (@available(macOS 14.0, *)) {
-        AVSpeechSynthesisPersonalVoiceAuthorizationStatus pvStatus = AVSpeechSynthesizer.personalVoiceAuthorizationStatus;
-        NSString *pvTitle = (pvStatus == AVSpeechSynthesisPersonalVoiceAuthorizationStatusAuthorized)
-            ? @"✓ 已授權 Apple 個人聲音（系統原生克隆）"
-            : @"授權 Apple 個人聲音（macOS 原生聲音克隆）";
-        NSMenuItem *pvItem = [[NSMenuItem alloc] initWithTitle:pvTitle action:@selector(menuAuthorizePersonalVoice) keyEquivalent:@""];
-        pvItem.target = self;
-        [voiceMenu addItem:pvItem];
-    }
-
-    {
-        NSUInteger pvCount = 0;
-        NSMutableArray<NSString *> *pvLangs = [NSMutableArray array];
-        for (AVSpeechSynthesisVoice *v in [AVSpeechSynthesisVoice speechVoices]) {
-            if ([SrutiSpeaker isPersonalVoice:v]) { pvCount++; [pvLangs addObject:v.language]; }
-        }
-        NSString *diag = pvCount > 0
-            ? [NSString stringWithFormat:@"偵測到 %lu 個個人聲音（%@）", (unsigned long)pvCount, [pvLangs componentsJoinedByString:@"、"]]
-            : @"未偵測到可用的個人聲音（請先授權）";
-        NSMenuItem *diagItem = [[NSMenuItem alloc] initWithTitle:diag action:nil keyEquivalent:@""];
-        diagItem.enabled = NO;
-        [voiceMenu addItem:diagItem];
-    }
-
-    NSMenuItem *autoVoice = [[NSMenuItem alloc] initWithTitle:@"自動選擇最佳系統語音（優先增強／高階）" action:@selector(menuSelectVoice:) keyEquivalent:@""];
+    NSMenuItem *autoVoice = [[NSMenuItem alloc] initWithTitle:@"自動選擇最佳離線系統語音（優先增強／高階）" action:@selector(menuSelectVoice:) keyEquivalent:@""];
     autoVoice.target = self;
     autoVoice.representedObject = @"";
-    autoVoice.state = (!cfg.useLocalVoiceClone && cfg.voiceIdentifier.length == 0) ? NSControlStateValueOn : NSControlStateValueOff;
+    autoVoice.state = (!cfg.useLocalVoiceClone && !edgeActive && cfg.voiceIdentifier.length == 0) ? NSControlStateValueOn : NSControlStateValueOff;
     [voiceMenu addItem:autoVoice];
 
     NSArray<AVSpeechSynthesisVoice *> *voices = [SrutiSpeaker curatedVoices];
@@ -2038,12 +2154,12 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:label action:@selector(menuSelectVoice:) keyEquivalent:@""];
         it.target = self;
         it.representedObject = v.identifier;
-        it.state = (!cfg.useLocalVoiceClone && [cfg.voiceIdentifier isEqualToString:v.identifier]) ? NSControlStateValueOn : NSControlStateValueOff;
+        it.state = (!cfg.useLocalVoiceClone && !edgeActive && [cfg.voiceIdentifier isEqualToString:v.identifier]) ? NSControlStateValueOn : NSControlStateValueOff;
         [voiceMenu addItem:it];
     }
 
     [voiceMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *dlVoices = [[NSMenuItem alloc] initWithTitle:@"打開「系統設定 → 輔助使用」下載更多高音質／個人聲音…" action:@selector(menuOpenVoiceSettings) keyEquivalent:@""];
+    NSMenuItem *dlVoices = [[NSMenuItem alloc] initWithTitle:@"打開「系統設定 → 輔助使用」管理系統語音…" action:@selector(menuOpenVoiceSettings) keyEquivalent:@""];
     dlVoices.target = self;
     [voiceMenu addItem:dlVoices];
 
@@ -2757,11 +2873,26 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [self rebuildMenu];
     }
 }
+- (void)menuSelectEdgeVoice:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        [_speech cancel];
+        [self updateStatusIconListening:NO];
+        if (SrutiConfig.shared.edgeTTSBinaryPath.length == 0) {
+            [self showAlert:@"未偵測到 edge-tts" message:@"請先執行：\npython3 -m venv ~/.local/venvs/sruti-tts\n~/.local/venvs/sruti-tts/bin/pip install edge-tts"];
+            return;
+        }
+        SrutiConfig.shared.useLocalVoiceClone = NO;
+        SrutiConfig.shared.edgeVoiceName = sender.representedObject;
+        [self rebuildMenu];
+        [_speaker speak:[SrutiSpeaker testPhraseForCurrentVoice]];
+    }
+}
 - (void)menuSelectVoice:(NSMenuItem *)sender {
     if ([sender.representedObject isKindOfClass:[NSString class]]) {
         [_speech cancel];
         [self updateStatusIconListening:NO];
         SrutiConfig.shared.useLocalVoiceClone = NO;
+        SrutiConfig.shared.edgeVoiceName = @"";
         SrutiConfig.shared.voiceIdentifier = sender.representedObject;
         [self rebuildMenu];
         [_speaker speak:[SrutiSpeaker testPhraseForCurrentVoice]];
