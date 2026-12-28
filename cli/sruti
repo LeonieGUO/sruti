@@ -491,36 +491,35 @@ def cmd_chat(args: argparse.Namespace) -> None:
 
 def cmd_speak(args: argparse.Namespace) -> None:
     text = read_input_text(args.text)
-    voice_url = os.environ.get("SRUTI_VOICE_URL", "http://127.0.0.1:11435").rstrip("/")
-    payload: dict = {"input": text, "speed": args.speed}
+    edge_bin = Path.home() / ".local" / "venvs" / "sruti-tts" / "bin" / "edge-tts"
+    if edge_bin.is_file():
+        voice = args.voice or "zh-CN-XiaoxiaoNeural"
+        pct = round((args.speed - 1.0) * 100)
+        rate = f"{'+' if pct >= 0 else ''}{pct}%"
+        tmp_txt = Path(tempfile.mkstemp(prefix="sruti_txt_", suffix=".txt")[1])
+        out_mp3 = Path(args.out).expanduser() if args.out else Path(tempfile.mkstemp(prefix="sruti_tts_", suffix=".mp3")[1])
+        try:
+            tmp_txt.write_text(text, encoding="utf-8")
+            res = subprocess.run(
+                [str(edge_bin), "--no-progress", "--voice", voice, "--rate", rate, "--file", str(tmp_txt), "--write-media", str(out_mp3)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0 and out_mp3.stat().st_size > 200:
+                if args.out:
+                    sys.stderr.write(f"[已寫入音訊] {out_mp3}\n")
+                else:
+                    subprocess.run(["afplay", str(out_mp3)], check=False)
+                return
+        finally:
+            tmp_txt.unlink(missing_ok=True)
+            if not args.out:
+                out_mp3.unlink(missing_ok=True)
+    cmd = ["say"]
     if args.voice:
-        payload["voice"] = args.voice
-    req = urllib.request.Request(
-        f"{voice_url}/v1/audio/speech",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            wav_data = resp.read()
-        if args.out:
-            out_path = Path(args.out).expanduser()
-            out_path.write_bytes(wav_data)
-            sys.stderr.write(f"[已寫入音訊] {out_path}\n")
-        else:
-            tmp = Path(tempfile.mkstemp(prefix="sruti_tts_", suffix=".wav")[1])
-            try:
-                tmp.write_bytes(wav_data)
-                subprocess.run(["afplay", str(tmp)], check=False)
-            finally:
-                tmp.unlink(missing_ok=True)
-    except Exception:
-        cmd = ["say"]
-        if args.voice:
-            cmd += ["-v", args.voice]
-        cmd.append(text)
-        subprocess.run(cmd, check=False)
+        cmd += ["-v", args.voice]
+    cmd.append(text)
+    subprocess.run(cmd, check=False)
 
 
 def main() -> None:

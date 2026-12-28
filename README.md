@@ -19,10 +19,9 @@
     - Select text in any app, press `⌥ E`, and speak an instruction (*"縮短一點"*, *"改正式一點"*, *"翻成德文"*, *"解釋這段"*) to rewrite in-place or query directly.
   - **Personal Dictionary & Instant Voice Snippets (`~/.config/sruti/dictionary.json`)**:
     - Custom vocabulary terms are injected into both Apple Speech `contextualStrings` and Gemma 4 prompts for accurate philological/technical spelling, alongside exact `replacements` and zero-latency `snippets` expansion.
-  - **Flexible Voice Timbres & Local Voice Cloning**:
-    - **macOS Native Voice Picker**: choose among installed `zh-TW` / `zh-CN` / `de-DE` / `en-US` voices (auto-preferring **Premium / Enhanced / Siri** neural voices) with adjustable speech rate.
-    - **Apple Personal Voice**: built-in authorization & support for macOS native on-device Personal Voice cloning.
-    - **Local Open-Source MLX Voice Cloning (`scripts/voice_server.py`)**: built-in **8-second in-app voice sample recorder** (`~/.config/sruti/voice_clone/ref.wav`) paired with an Apple Silicon MLX sidecar server (`mlx-audio` + **Qwen3-TTS 0.6B-Base** zero-shot cloning or **CustomVoice** presets), with **streaming playback (first audio in ~0.9 s)**, model warm-up at service start, and seamless fallback to system speech.
+  - **Flexible Voice Timbres (Zero Idle RAM)**:
+    - **Xiaoxiao Neural Voice (`zh-CN-XiaoxiaoNeural`, Recommended)**: Crisp, natural Mandarin female neural voice via lightweight `edge-tts` (~22 MB venv, **0 MB idle RAM**, zero background daemon, sentence-pipelined prefetch playback, automatic offline fallback).
+    - **macOS Native Offline Voice Picker**: choose among installed `zh-TW` / `zh-CN` / `de-DE` / `en-US` voices (auto-preferring **Premium / Enhanced / Siri** neural voices) with adjustable speech rate.
   - **Smart Voice Intent Router**: understands natural voice commands (clipboard translation/polishing/BibTeX, clipboard screenshot vision OCR/LaTeX, saving voice notes to Obsidian `Inbox/`, launching local apps) as well as multi-turn local chat.
 - **Zero-Dependency CLI Toolkit (`cli/sruti`, symlinked as `sruti` & `gemma`)**
   - `sruti "question"` / `sruti chat` — offline Q&A & multi-turn chat (with `/img <path>` vision support)
@@ -73,23 +72,15 @@ python3 scripts/install_quick_actions.py
 ```
 Ensure `~/.local/bin` is on your `PATH` (e.g. `export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`).
 
-### 4. Optional: Local Zero-Shot Voice Cloning (Apple Silicon MLX)
-Clone your own voice locally from an **8-second recording** (supports Chinese, English, German, Japanese, etc.):
+### 4. Optional: Crisp Natural Female Voice — Xiaoxiao (`zh-CN-XiaoxiaoNeural`, Zero Idle RAM)
+Install the lightweight `edge-tts` helper (~22 MB total, zero background daemon, zero idle RAM, automatic offline fallback to macOS speech):
 ```bash
-# 1. Install mlx-audio in an isolated virtualenv
-python3.14 -m venv ~/.local/venvs/sruti-voice   # mlx-audio >= 0.6 requires Python >= 3.11
-~/.local/venvs/sruti-voice/bin/pip install -U mlx-audio soundfile numpy
-
-# 2. Record your 8-second sample from Śruti menu:
-#    Śruti Menu → 語音音色 → 錄製我的聲音樣本（8 秒克隆用）
-
-# 3. Install as an auto-start background service (Qwen3-TTS 0.6B-Base, ~1.9 GB model)
-./scripts/install_voice_service.sh          # uninstall: ./scripts/install_voice_service.sh uninstall
-
-# Or use natural built-in neural presets without recording (Vivian / Serena / Ryan / Aiden):
-~/.local/venvs/sruti-voice/bin/python scripts/voice_server.py --mode preset --voice Vivian
+python3 -m venv ~/.local/venvs/sruti-tts
+~/.local/venvs/sruti-tts/bin/pip install --no-cache-dir edge-tts
 ```
-Then toggle **Śruti Menu → 語音音色 → 使用本機開源音色克隆**!
+Śruti automatically detects `~/.local/venvs/sruti-tts/bin/edge-tts` and enables **曉曉 · 清晰明快神經女聲** in the **語音音色** menu.
+
+*(Optional local MLX voice cloning via `scripts/voice_server.py` and `scripts/install_voice_service.sh` also remains supported for advanced offline cloning.)*
 
 ---
 
