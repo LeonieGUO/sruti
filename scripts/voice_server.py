@@ -110,9 +110,10 @@ class VoiceEngine:
             assert self._model is not None
 
             kwargs: dict[str, Any] = {"text": text}
-            if speed and abs(speed - 1.0) > 0.02:
+            if speed and abs(speed - 1.0) > 0.06:
                 kwargs["speed"] = float(speed)
-            if lang:
+            # Qwen3-TTS auto-detects language (lang_code="auto"); other engines may accept explicit names
+            if lang and not self.model_id.lower().count("qwen3-tts"):
                 mapped = LANG_NAME_MAP.get(lang.lower())
                 if mapped:
                     kwargs["lang_code"] = mapped
