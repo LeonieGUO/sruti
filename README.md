@@ -6,11 +6,11 @@
 
 ---
 
-## Highlights · 核心特性 (v1.1)
+## Highlights · 核心特性 (v1.2)
 
-- **Native macOS Menu-Bar App (`Śruti.app`, Apple Silicon native binary)**
-  - Written in zero-dependency Objective-C (ARC) with AppKit, Apple Speech Framework, AVFoundation, Accessibility API, and Carbon global hotkeys.
-  - Non-activating obsidian-and-gold floating HUD (`NSPanel`) with a **live 12-bar audio waveform visualizer** and active app context pill — never steals cursor focus from Word, Obsidian, or browsers.
+- **Native macOS Tahoe Liquid Glass App (`Śruti.app`, Apple Silicon native binary)**
+  - Written in zero-dependency Objective-C (ARC) with AppKit, Apple Speech Framework, AVFoundation, QuartzCore, Accessibility API, and Carbon global hotkeys.
+  - **Authentic Apple Liquid Glass Design**: non-activating floating HUD (`NSPanel`) powered natively by macOS Tahoe's `NSGlassEffectView` & `NSGlassEffectContainerView` (with graceful `NSVisualEffectView` continuous-squircle fallback on macOS 13–15), full **adaptive Light & Dark system appearance**, concentric corner radii, interactive glass capsule toolbar buttons, segmented mode switcher, Spotlight-style capsule input field, live **acoustic waveform visualizer**, macOS Tahoe SF Symbol menu bar icons, and a Liquid Glass squircle app icon — never steals cursor focus from Word, Obsidian, or browsers.
   - **Context-Aware Typeless Dictation (`⌥⇧ Space`)**:
     - Automatically detects the active app (**Email / Chat / Academic Writing / Code & Terminal**) and adapts tone & formatting dynamically.
     - Strips spoken filler words, handles **mid-sentence self-corrections** (e.g. *"三點…不對改四點"* → keeps only *"四點"*), and formats spoken lists into clean bullet points.

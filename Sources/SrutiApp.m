@@ -2170,19 +2170,23 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     });
 }
 
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+
 - (void)updateInteractiveVisuals {
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.12;
         ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-        self->_hoverOverlay.animator.alphaValue = self->_pressed ? 1.0 : (self->_hovered ? 0.65 : 0.0);
-        self->_hoverOverlay.layer.opacity = self->_pressed ? 1.0f : (self->_hovered ? 0.65f : 0.0f);
+        self->_hoverOverlay.layer.opacity = self->_pressed ? 0.85f : (self->_hovered ? 0.42f : 0.0f);
     }];
     if (self.layer) {
-        CATransform3D t = _pressed ? CATransform3DMakeScale(0.96, 0.96, 1.0) : CATransform3DIdentity;
-        CGRect b = self.bounds;
-        self.layer.anchorPoint = CGPointMake(0.5, 0.5);
-        self.layer.position = CGPointMake(NSMidX(self.frame), NSMidY(self.frame));
-        (void)b;
+        CATransform3D t = CATransform3DIdentity;
+        if (_pressed) {
+            CGFloat cx = self.bounds.size.width * 0.5;
+            CGFloat cy = self.bounds.size.height * 0.5;
+            t = CATransform3DTranslate(t, cx, cy, 0.0);
+            t = CATransform3DScale(t, 0.96, 0.96, 1.0);
+            t = CATransform3DTranslate(t, -cx, -cy, 0.0);
+        }
         [CATransaction begin];
         [CATransaction setAnimationDuration:0.10];
         self.layer.transform = t;
@@ -2324,6 +2328,18 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     [self refreshColors];
 }
 
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+
+- (NSAttributedString *)attributedTitle:(NSString *)title selected:(BOOL)selected {
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentCenter;
+    return [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:(selected ? NSFontWeightSemibold : NSFontWeightMedium)],
+        NSForegroundColorAttributeName: selected ? NSColor.labelColor : NSColor.secondaryLabelColor,
+        NSParagraphStyleAttributeName: ps
+    }];
+}
+
 - (void)refreshColors {
     BOOL dark = SrutiIsDarkAppearance(self.effectiveAppearance);
     self.layer.cornerRadius = 12.0;
@@ -2341,8 +2357,8 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         self->_thumb.layer.shadowRadius = 2.0;
         self->_thumb.layer.shadowOffset = CGSizeMake(0, -0.5);
     }];
-    _btnChat.contentTintColor = (_selectedMode == SrutiModeAssistant) ? NSColor.labelColor : NSColor.secondaryLabelColor;
-    _btnDictate.contentTintColor = (_selectedMode == SrutiModeDictate) ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    _btnChat.attributedTitle = [self attributedTitle:@"對話" selected:(_selectedMode == SrutiModeAssistant)];
+    _btnDictate.attributedTitle = [self attributedTitle:@"聽寫" selected:(_selectedMode == SrutiModeDictate)];
 }
 @end
 
@@ -2456,7 +2472,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
 @end
 
 @implementation SrutiHUDPanel {
-    NSView *_brandBadge;
+    SrutiAdaptiveCardView *_brandBadge;
     NSImageView *_brandIcon;
     SrutiModeSegmentedPill *_modeSegment;
     SrutiAdaptiveCardView *_contextPill;
@@ -2561,11 +2577,10 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     self.contentView = rootGlass;
 
     // 1. Header Bar: Brand Glyph + Śruti + Segmented Mode Pill + Context Pill + Live Waveform + Close
-    _brandBadge = [[NSView alloc] init];
-    _brandBadge.wantsLayer = YES;
-    _brandBadge.layer.cornerRadius = 8.0;
-    _brandBadge.layer.cornerCurve = kCACornerCurveContinuous;
-    _brandBadge.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.16].CGColor;
+    _brandBadge = [[SrutiAdaptiveCardView alloc] initWithFrame:NSZeroRect];
+    _brandBadge.cornerRadius = 8.0;
+    _brandBadge.borderWidth = 0.0;
+    _brandBadge.fillColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.16];
     _brandBadge.translatesAutoresizingMaskIntoConstraints = NO;
 
     _brandIcon = [[NSImageView alloc] init];
@@ -2891,7 +2906,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
 
     _modeSegment.selectedMode = SrutiConfig.shared.mode;
     _brandIcon.contentTintColor = listening ? NSColor.systemRedColor : NSColor.controlAccentColor;
-    _brandBadge.layer.backgroundColor = [(listening ? NSColor.systemRedColor : NSColor.controlAccentColor) colorWithAlphaComponent:0.16].CGColor;
+    _brandBadge.fillColor = [(listening ? NSColor.systemRedColor : NSColor.controlAccentColor) colorWithAlphaComponent:0.16];
 
     _micButton.title = listening ? @"停止" : @"說話";
     _micButton.symbolName = listening ? @"stop.fill" : @"mic.fill";
@@ -2928,7 +2943,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
 
 - (void)setTranscript:(NSString *)text {
     NSString *clean = text ?: @"";
-    if ([clean hasPrefix:@"🎙 "]) clean = [clean substringFromIndex:3];
+    if ([clean hasPrefix:@"🎙 "]) clean = [clean substringFromIndex:@"🎙 ".length];
     _transcriptLabel.stringValue = clean;
 }
 
