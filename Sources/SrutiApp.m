@@ -881,6 +881,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         @"messages": messages,
         @"stream": @YES,
         @"think": @(think),
+        @"keep_alive": @(-1), // keep Gemma 4 resident: avoids ~7 s cold reloads
         @"options": @{ @"temperature": @0.25 }
     };
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:180.0];
@@ -958,6 +959,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 + (NSString *)testPhraseForCurrentVoice;
 - (void)checkLocalVoiceServerHealth:(void (^)(BOOL ok, NSString *engineName))completion;
 - (void)speak:(NSString *)text;
+- (void)beginUtterance;
+- (void)feedText:(NSString *)delta;
+- (void)endUtterance;
 - (void)stop;
 @end
 
@@ -972,11 +976,19 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     AVAudioPlayerNode *_streamNode;
     AVAudioFormat *_streamFormat;
     NSMutableData *_pcmCarry;
-    NSString *_streamText;
     NSUInteger _streamGeneration;
     NSInteger _pendingBuffers;
-    BOOL _streamGotAudio;
-    BOOL _streamFinished;
+    BOOL _requestInFlight;
+    BOOL _requestGotAudio;
+    NSString *_currentRequestText;
+    // Sentence pipeline
+    NSMutableString *_textBuffer;
+    NSMutableArray<NSString *> *_sentenceQueue;
+    NSMutableSet<AVSpeechUtterance *> *_liveUtterances;
+    NSUInteger _cloneRequestsStarted;
+    BOOL _utteranceOpen;
+    BOOL _useClone;
+    BOOL _spokeFirst;
 }
 
 - (instancetype)init {
@@ -1082,28 +1094,128 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     return @"en";
 }
 
-- (void)speak:(NSString *)text {
-    [self stop];
-    NSString *cleaned = [self cleanTextForSpeech:text];
-    if (cleaned.length == 0) return;
+// MARK: Public speaking API (sentence-pipelined)
 
-    if (SrutiConfig.shared.useLocalVoiceClone) {
-        [self speakWithLocalCloneServer:cleaned];
-    } else {
-        [self speakWithSystemVoice:cleaned];
+- (void)speak:(NSString *)text {
+    [self beginUtterance];
+    [self feedText:text];
+    [self endUtterance];
+}
+
+- (void)beginUtterance {
+    [self stop];
+    _utteranceOpen = YES;
+    _useClone = SrutiConfig.shared.useLocalVoiceClone;
+    _textBuffer = [NSMutableString string];
+    _sentenceQueue = [NSMutableArray array];
+    _spokeFirst = NO;
+    _cloneRequestsStarted = 0;
+}
+
+- (void)feedText:(NSString *)delta {
+    if (!_utteranceOpen || delta.length == 0) return;
+    [_textBuffer appendString:delta];
+    [self extractSentencesFinal:NO];
+}
+
+- (void)endUtterance {
+    if (!_utteranceOpen) return;
+    [self extractSentencesFinal:YES];
+    _utteranceOpen = NO;
+    [self pumpQueue];
+    [self finishIfDone];
+}
+
+- (void)extractSentencesFinal:(BOOL)final {
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    while (_textBuffer.length > 0) {
+        NSString *buf = _textBuffer;
+        // Never split inside an unterminated ``` code fence
+        NSUInteger fences = [buf componentsSeparatedByString:@"```"].count - 1;
+        if (fences % 2 == 1 && !final) return;
+        NSUInteger n = buf.length;
+        NSInteger cut = -1;
+        for (NSUInteger i = 0; i < n; i++) {
+            unichar c = [buf characterAtIndex:i];
+            BOOL strong = (c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0xFF1B || c == '\n' || c == '!' || c == '?' || c == ';');
+            BOOL dot = (c == '.' && i + 1 < n && [ws characterIsMember:[buf characterAtIndex:i + 1]]);
+            // Cut the very first clause early at a comma so audio can start sooner
+            BOOL comma = (!_spokeFirst && i >= 8 && (c == 0xFF0C || c == 0x3001 || c == ','));
+            if (strong || dot || comma) { cut = (NSInteger)i; break; }
+        }
+        if (cut < 0) {
+            if (!final) return;
+            cut = (NSInteger)n - 1;
+        }
+        NSUInteger end = (NSUInteger)cut + 1;
+        while (end < n) {
+            unichar c = [buf characterAtIndex:end];
+            if (c == 0x300D || c == 0x300F || c == 0x201D || c == ')' || c == 0xFF09 || c == '"') end++;
+            else break;
+        }
+        NSString *piece = [buf substringToIndex:end];
+        [_textBuffer deleteCharactersInRange:NSMakeRange(0, end)];
+        [self enqueueSentence:piece];
     }
 }
 
-- (void)speakWithLocalCloneServer:(NSString *)cleaned {
-    [self startStreamingClone:cleaned];
+- (void)enqueueSentence:(NSString *)raw {
+    NSString *s = [self cleanTextForSpeech:[[SrutiPersonalStore shared] applyReplacementsToText:raw]];
+    if (s.length == 0) return;
+    if ([s rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet].location == NSNotFound) return;
+    if (!_spokeFirst && self.onStateChange) self.onStateChange(YES);
+    _spokeFirst = YES;
+    if (_useClone) {
+        [_sentenceQueue addObject:s];
+        [self pumpQueue];
+    } else {
+        [self speakWithSystemVoice:s];
+    }
 }
 
-// MARK: Streaming clone playback
+// MARK: Streaming clone playback (one continuous player, one request in flight)
 
-- (void)startStreamingClone:(NSString *)cleaned {
+- (void)pumpQueue {
+    if (!_useClone || _requestInFlight || _sentenceQueue.count == 0) return;
+    NSMutableString *batch = [NSMutableString stringWithString:_sentenceQueue.firstObject];
+    [_sentenceQueue removeObjectAtIndex:0];
+    // Keep the first request tiny for a fast start; batch later sentences to reduce per-request overhead
+    if (_cloneRequestsStarted > 0) {
+        while (_sentenceQueue.count > 0 && batch.length + _sentenceQueue.firstObject.length <= 140) {
+            [batch appendString:_sentenceQueue.firstObject];
+            [_sentenceQueue removeObjectAtIndex:0];
+        }
+    }
+    _cloneRequestsStarted++;
+    [self startCloneRequest:batch];
+}
+
+- (BOOL)ensureStreamEngine {
+    if (_streamEngine && _streamNode) return YES;
+    _streamFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:24000 channels:1 interleaved:NO];
+    _streamEngine = [[AVAudioEngine alloc] init];
+    _streamNode = [[AVAudioPlayerNode alloc] init];
+    [_streamEngine attachNode:_streamNode];
+    [_streamEngine connect:_streamNode to:_streamEngine.mainMixerNode format:_streamFormat];
+    NSError *err = nil;
+    if (![_streamEngine startAndReturnError:&err]) {
+        _streamEngine = nil;
+        _streamNode = nil;
+        return NO;
+    }
+    [_streamNode play];
+    _pendingBuffers = 0;
+    return YES;
+}
+
+- (void)startCloneRequest:(NSString *)text {
+    if (![self ensureStreamEngine]) {
+        [self cloneRequestFailedWithText:text];
+        return;
+    }
     SrutiConfig *cfg = SrutiConfig.shared;
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v1/audio/speech/stream", cfg.voiceServerBaseURL]];
-    NSMutableDictionary *payload = [@{ @"input": cleaned, @"speed": @(cfg.speechRateMultiplier), @"interval": @0.8 } mutableCopy];
+    NSMutableDictionary *payload = [@{ @"input": text, @"speed": @(cfg.speechRateMultiplier), @"interval": @0.8 } mutableCopy];
     if ([NSFileManager.defaultManager fileExistsAtPath:cfg.voiceCloneWavURL.path]) {
         payload[@"ref_audio"] = cfg.voiceCloneWavURL.path;
         NSString *refTxt = [NSString stringWithContentsOfURL:cfg.voiceCloneTextURL encoding:NSUTF8StringEncoding error:nil];
@@ -1114,33 +1226,16 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
 
-    _streamGeneration++;
-    _streamText = cleaned;
-    _pcmCarry = [NSMutableData data];
-    _pendingBuffers = 0;
-    _streamGotAudio = NO;
-    _streamFinished = NO;
-
-    _streamFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:24000 channels:1 interleaved:NO];
-    _streamEngine = [[AVAudioEngine alloc] init];
-    _streamNode = [[AVAudioPlayerNode alloc] init];
-    [_streamEngine attachNode:_streamNode];
-    [_streamEngine connect:_streamNode to:_streamEngine.mainMixerNode format:_streamFormat];
-    NSError *err = nil;
-    if (![_streamEngine startAndReturnError:&err]) {
-        [self teardownStream];
-        [self speakWithSystemVoice:cleaned];
-        return;
-    }
-    [_streamNode play];
-    if (self.onStateChange) self.onStateChange(YES);
-
     if (!_streamSession) {
         NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         c.timeoutIntervalForRequest = 30.0;
         c.timeoutIntervalForResource = 600.0;
         _streamSession = [NSURLSession sessionWithConfiguration:c delegate:self delegateQueue:NSOperationQueue.mainQueue];
     }
+    _requestInFlight = YES;
+    _requestGotAudio = NO;
+    _currentRequestText = text;
+    _pcmCarry = [NSMutableData data];
     _streamTask = [_streamSession dataTaskWithRequest:req];
     _streamTask.taskDescription = [NSString stringWithFormat:@"%lu", (unsigned long)_streamGeneration];
     [_streamTask resume];
@@ -1154,9 +1249,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
  didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
     NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
-    if (![self isCurrentStreamTask:dataTask] || http.statusCode != 200) {
+    if (![self isCurrentStreamTask:dataTask]) { completionHandler(NSURLSessionResponseCancel); return; }
+    if (http.statusCode != 200) {
         completionHandler(NSURLSessionResponseCancel);
-        if ([self isCurrentStreamTask:dataTask]) [self streamFailedFallback];
+        _streamTask = nil;
+        [self cloneRequestFailedWithText:_currentRequestText];
         return;
     }
     completionHandler(NSURLSessionResponseAllow);
@@ -1176,7 +1273,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     for (AVAudioFrameCount i = 0; i < frames; i++) dst[i] = (float)src[i] / 32768.0f;
     [_pcmCarry replaceBytesInRange:NSMakeRange(0, usable) withBytes:NULL length:0];
 
-    _streamGotAudio = YES;
+    _requestGotAudio = YES;
     _pendingBuffers++;
     NSUInteger gen = _streamGeneration;
     __weak typeof(self) ws = self;
@@ -1185,7 +1282,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             __strong typeof(ws) s = ws;
             if (!s || gen != s->_streamGeneration) return;
             s->_pendingBuffers--;
-            [s finishStreamIfDone];
+            [s finishIfDone];
         });
     }];
 }
@@ -1194,26 +1291,31 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     (void)session;
     if (![self isCurrentStreamTask:task]) return;
     if (error && error.code == NSURLErrorCancelled) return;
-    if (!_streamGotAudio) {
-        [self streamFailedFallback];
+    _streamTask = nil;
+    _requestInFlight = NO;
+    if (!_requestGotAudio) {
+        [self cloneRequestFailedWithText:_currentRequestText];
         return;
     }
-    _streamFinished = YES;
-    [self finishStreamIfDone];
+    // Fetch the next sentence immediately while the current audio is still playing
+    [self pumpQueue];
+    [self finishIfDone];
 }
 
-- (void)finishStreamIfDone {
-    if (_streamFinished && _pendingBuffers <= 0 && _streamNode) {
-        [self teardownStream];
-        if (self.onStateChange) self.onStateChange(NO);
-    }
-}
-
-- (void)streamFailedFallback {
-    NSString *text = _streamText;
-    [self teardownStream];
+- (void)cloneRequestFailedWithText:(NSString *)text {
+    _requestInFlight = NO;
+    _useClone = NO; // fall back to system voice for the rest of this utterance
     if (self.onNotice) self.onNotice(@"本機克隆語音服務無回應，已自動改用系統語音朗讀");
     if (text.length > 0) [self speakWithSystemVoice:text];
+    for (NSString *rest in _sentenceQueue) [self speakWithSystemVoice:rest];
+    [_sentenceQueue removeAllObjects];
+    [self finishIfDone];
+}
+
+- (void)finishIfDone {
+    if (_utteranceOpen || _requestInFlight || _sentenceQueue.count > 0 || _pendingBuffers > 0 || _liveUtterances.count > 0) return;
+    if (_streamEngine) [self teardownStream];
+    if (self.onStateChange) self.onStateChange(NO);
 }
 
 - (void)teardownStream {
@@ -1226,57 +1328,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _streamEngine = nil;
     _pcmCarry = nil;
     _pendingBuffers = 0;
-    _streamFinished = NO;
+    _requestInFlight = NO;
 }
 
-- (void)legacySpeakWithLocalCloneServer:(NSString *)cleaned {
-    SrutiConfig *cfg = SrutiConfig.shared;
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v1/audio/speech", cfg.voiceServerBaseURL]];
-    NSMutableDictionary *payload = [@{
-        @"input": cleaned,
-        @"lang": [self detectLanguageCode:cleaned],
-        @"speed": @(cfg.speechRateMultiplier)
-    } mutableCopy];
-
-    if ([NSFileManager.defaultManager fileExistsAtPath:cfg.voiceCloneWavURL.path]) {
-        payload[@"ref_audio"] = cfg.voiceCloneWavURL.path;
-        NSString *refTxt = [NSString stringWithContentsOfURL:cfg.voiceCloneTextURL encoding:NSUTF8StringEncoding error:nil];
-        if (refTxt.length > 0) {
-            payload[@"ref_text"] = [refTxt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        }
-    }
-
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:45.0];
-    req.HTTPMethod = @"POST";
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-
-    if (self.onStateChange) self.onStateChange(YES);
-    __weak typeof(self) ws = self;
-    _ttsTask = [NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        __strong typeof(ws) s = ws;
-        if (!s) return;
-        NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (err && err.code == NSURLErrorCancelled) return;
-            if (err || !data || data.length < 100 || http.statusCode != 200) {
-                if (s.onNotice) s.onNotice(@"本機克隆語音服務未啟動，已自動改用系統語音朗讀");
-                [s speakWithSystemVoice:cleaned];
-                return;
-            }
-            NSError *playErr = nil;
-            s->_player = [[AVAudioPlayer alloc] initWithData:data error:&playErr];
-            if (!s->_player || playErr) {
-                [s speakWithSystemVoice:cleaned];
-                return;
-            }
-            s->_player.delegate = s;
-            [s->_player prepareToPlay];
-            [s->_player play];
-        });
-    }];
-    [_ttsTask resume];
-}
 
 - (AVSpeechSynthesisVoice *)bestSystemVoiceForText:(NSString *)cleaned {
     NSString *lang = [self detectLanguageCode:cleaned];
@@ -1337,12 +1391,18 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     utt.voice = [self bestSystemVoiceForText:cleaned];
     float rate = AVSpeechUtteranceDefaultSpeechRate * SrutiConfig.shared.speechRateMultiplier;
     utt.rate = fminf(AVSpeechUtteranceMaximumSpeechRate, fmaxf(AVSpeechUtteranceMinimumSpeechRate, rate));
+    if (!_liveUtterances) _liveUtterances = [NSMutableSet set];
+    [_liveUtterances addObject:utt];
     if (self.onStateChange) self.onStateChange(YES);
-    [_synth speakUtterance:utt];
+    [_synth speakUtterance:utt]; // AVSpeechSynthesizer queues utterances in order
 }
 
 - (void)stop {
+    _utteranceOpen = NO;
+    [_sentenceQueue removeAllObjects];
+    _textBuffer = nil;
     [self teardownStream];
+    [_liveUtterances removeAllObjects];
     [_ttsTask cancel];
     _ttsTask = nil;
     if (_player.isPlaying) [_player stop];
@@ -1351,18 +1411,22 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     if (self.onStateChange) self.onStateChange(NO);
 }
 
-- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
-    (void)synthesizer; (void)utterance;
+- (void)systemUtteranceEnded:(AVSpeechUtterance *)utterance {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.onStateChange) self.onStateChange(NO);
+        if (![self->_liveUtterances containsObject:utterance]) return; // stale callback from a stopped utterance
+        [self->_liveUtterances removeObject:utterance];
+        [self finishIfDone];
     });
 }
 
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer;
+    [self systemUtteranceEnded:utterance];
+}
+
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
-    (void)synthesizer; (void)utterance;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.onStateChange) self.onStateChange(NO);
-    });
+    (void)synthesizer;
+    [self systemUtteranceEnded:utterance];
 }
 
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
@@ -2463,16 +2527,21 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     if (images.count > 0) userMsg[@"images"] = images;
     NSArray *msgs = @[@{@"role": @"system", @"content": system}, userMsg];
 
+    BOOL speakLive = speak && SrutiConfig.shared.speakReplies;
+    if (speakLive) [_speaker beginUtterance];
     __weak typeof(self) ws = self;
     [_ollama streamChatWithMessages:msgs model:SrutiConfig.shared.modelName think:SrutiConfig.shared.enableThinking
         onDelta:^(NSString *chunk) {
             __strong typeof(ws) s = ws;
-            if (s) [s->_hud appendResponse:chunk];
+            if (!s) return;
+            [s->_hud appendResponse:chunk];
+            if (speakLive) [s->_speaker feedText:chunk];
         }
         onComplete:^(NSString *full, NSError *err) {
             __strong typeof(ws) s = ws;
             if (!s) return;
             if (err) {
+                if (speakLive) [s->_speaker stop];
                 [s->_hud setStatus:[NSString stringWithFormat:@"失敗：%@", err.localizedDescription] color:NSColor.systemRedColor listening:NO];
                 return;
             }
@@ -2489,7 +2558,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             } else {
                 [s deliverFinalText:cleaned autoPaste:autoPaste alwaysCopy:alwaysCopy];
             }
-            if (speak && SrutiConfig.shared.speakReplies) [s->_speaker speak:cleaned];
+            if (speakLive) [s->_speaker endUtterance];
         }];
 }
 
@@ -2508,16 +2577,21 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [_history addObjectsFromArray:tail];
     }
 
+    BOOL speakLive = SrutiConfig.shared.speakReplies;
+    if (speakLive) [_speaker beginUtterance];
     __weak typeof(self) ws = self;
     [_ollama streamChatWithMessages:_history model:SrutiConfig.shared.modelName think:SrutiConfig.shared.enableThinking
         onDelta:^(NSString *chunk) {
             __strong typeof(ws) s = ws;
-            if (s) [s->_hud appendResponse:chunk];
+            if (!s) return;
+            [s->_hud appendResponse:chunk];
+            if (speakLive) [s->_speaker feedText:chunk];
         }
         onComplete:^(NSString *full, NSError *err) {
             __strong typeof(ws) s = ws;
             if (!s) return;
             if (err) {
+                if (speakLive) [s->_speaker stop];
                 [s->_hud setStatus:[NSString stringWithFormat:@"連線失敗：%@", err.localizedDescription] color:NSColor.systemRedColor listening:NO];
                 return;
             }
@@ -2526,7 +2600,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             [s rebuildMenu];
             [s copyToPasteboard:full];
             [s->_hud setStatus:@"完成 · 已複製 · 按 ⌥Space 繼續對話" color:NSColor.systemGreenColor listening:NO];
-            if (SrutiConfig.shared.speakReplies) [s->_speaker speak:full];
+            if (speakLive) [s->_speaker endUtterance];
         }];
 }
 
@@ -2614,6 +2688,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         if (ok && models.count > 0 && ![models containsObject:SrutiConfig.shared.modelName]) {
             SrutiConfig.shared.modelName = models[0];
         }
+        if (ok) [s preloadOllamaModel];
         [s rebuildMenu];
     }];
     [_speaker checkLocalVoiceServerHealth:^(BOOL ok, NSString *engineName) {
@@ -2623,6 +2698,16 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         s->_voiceServerEngine = engineName;
         [s rebuildMenu];
     }];
+}
+
+- (void)preloadOllamaModel {
+    // An empty /api/generate request loads the model into memory and keeps it resident
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/api/generate", SrutiConfig.shared.ollamaBaseURL]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:120.0];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"model": SrutiConfig.shared.modelName, @"keep_alive": @(-1)} options:0 error:nil];
+    [[NSURLSession.sharedSession dataTaskWithRequest:req] resume];
 }
 
 - (void)showAlert:(NSString *)title message:(NSString *)msg {
