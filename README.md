@@ -77,14 +77,14 @@ Ensure `~/.local/bin` is on your `PATH` (e.g. `export PATH="$HOME/.local/bin:$PA
 Clone your own voice locally from an **8-second recording** (supports Chinese, English, German, Japanese, etc.):
 ```bash
 # 1. Install mlx-audio in an isolated virtualenv
-python3 -m venv ~/.local/venvs/sruti-voice
+python3.14 -m venv ~/.local/venvs/sruti-voice   # mlx-audio >= 0.6 requires Python >= 3.11
 ~/.local/venvs/sruti-voice/bin/pip install -U mlx-audio soundfile numpy
 
 # 2. Record your 8-second sample from Śruti menu:
 #    Śruti Menu → 語音音色 → 錄製我的聲音樣本（8 秒克隆用）
 
-# 3. Start local MLX voice cloning server (Qwen3-TTS 0.6B-Base)
-~/.local/venvs/sruti-voice/bin/python scripts/voice_server.py --mode clone
+# 3. Install as an auto-start background service (Qwen3-TTS 0.6B-Base, ~1.9 GB model)
+./scripts/install_voice_service.sh          # uninstall: ./scripts/install_voice_service.sh uninstall
 
 # Or use natural built-in neural presets without recording (Vivian / Serena / Ryan / Aiden):
 ~/.local/venvs/sruti-voice/bin/python scripts/voice_server.py --mode preset --voice Vivian
@@ -122,7 +122,8 @@ sruti/
 ├── scripts/
 │   ├── build_app.sh               # Compiles arm64 binary, generates AppIcon.icns, signs Śruti.app
 │   ├── install_quick_actions.py   # Installs CLI symlinks & 6 macOS Services/Quick Actions
-│   └── voice_server.py            # Optional local Apple Silicon MLX voice cloning & TTS server
+│   ├── voice_server.py            # Optional local Apple Silicon MLX voice cloning & TTS server
+│   └── install_voice_service.sh   # Installs voice_server.py as a LaunchAgent (auto-start)
 ├── LICENSE                        # MIT License
 └── README.md
 ```
