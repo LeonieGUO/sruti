@@ -22,12 +22,16 @@ clang -fobjc-arc -O2 -Wall -Wextra \
   -o "$MACOS_DIR/Sruti" \
   "$ROOT_DIR/Sources/SrutiApp.m"
 
-echo "[2/4] Generating macOS Tahoe Liquid Glass AppIcon.icns..."
+echo "[2/4] Building obsidian-and-gold Liquid Glass AppIcon.icns..."
 TMP_DIR="$(mktemp -d)"
 ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 
-cat > "$TMP_DIR/make_icon.m" <<'OBJC'
+ICON_SRC="$ROOT_DIR/assets/sruti-icon.png"
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "$TMP_DIR/icon_1024.png"
+else
+  cat > "$TMP_DIR/make_icon.m" <<'OBJC'
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -37,148 +41,25 @@ int main(int argc, const char *argv[]) {
         NSString *outPath = [NSString stringWithUTF8String:argv[1]];
         CGFloat size = 1024.0;
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL
-                          pixelsWide:(NSInteger)size
-                          pixelsHigh:(NSInteger)size
-                       bitsPerSample:8
-                     samplesPerPixel:4
-                            hasAlpha:YES
-                            isPlanar:NO
-                      colorSpaceName:NSCalibratedRGBColorSpace
-                         bytesPerRow:0
-                        bitsPerPixel:0];
+            initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)size pixelsHigh:(NSInteger)size
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+            colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
         NSGraphicsContext *gctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:gctx];
-        CGContextRef ctx = gctx.CGContext;
-        CGContextSetAllowsAntialiasing(ctx, true);
-        CGContextSetShouldAntialias(ctx, true);
-
-        // Standard macOS App Icon squircle inset (824x824 centered inside 1024x1024)
         CGRect tile = CGRectInset(CGRectMake(0, 0, size, size), 100.0, 100.0);
-        CGFloat radius = 186.0;
-        NSBezierPath *squircle = [NSBezierPath bezierPathWithRoundedRect:tile xRadius:radius yRadius:radius];
-
-        // Soft ambient Apple icon drop shadow
-        CGContextSaveGState(ctx);
-        NSShadow *tileShadow = [[NSShadow alloc] init];
-        tileShadow.shadowColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.32];
-        tileShadow.shadowBlurRadius = 38.0;
-        tileShadow.shadowOffset = NSMakeSize(0, -18.0);
-        [tileShadow set];
-        [[NSColor colorWithCalibratedRed:0.08 green:0.10 blue:0.16 alpha:1.0] setFill];
+        NSBezierPath *squircle = [NSBezierPath bezierPathWithRoundedRect:tile xRadius:186.0 yRadius:186.0];
+        [[NSColor colorWithCalibratedRed:0.06 green:0.09 blue:0.16 alpha:1.0] setFill];
         [squircle fill];
-        CGContextRestoreGState(ctx);
-
-        // Clip all internal optical layers to the squircle
-        [NSGraphicsContext saveGraphicsState];
-        [squircle addClip];
-
-        // 1. Deep Liquid Glass sapphire-graphite base gradient
-        NSGradient *baseGrad = [[NSGradient alloc] initWithColorsAndLocations:
-            [NSColor colorWithCalibratedRed:0.18 green:0.25 blue:0.38 alpha:1.0], 0.0,
-            [NSColor colorWithCalibratedRed:0.09 green:0.13 blue:0.23 alpha:1.0], 0.48,
-            [NSColor colorWithCalibratedRed:0.05 green:0.07 blue:0.14 alpha:1.0], 1.0,
-            nil];
-        [baseGrad drawInBezierPath:squircle angle:-90.0];
-
-        // 2. Top atmospheric refraction bloom (Apple Liquid Glass top light)
-        NSGradient *topBloom = [[NSGradient alloc] initWithColorsAndLocations:
-            [NSColor colorWithCalibratedRed:0.56 green:0.78 blue:1.0 alpha:0.34], 0.0,
-            [NSColor colorWithCalibratedRed:0.34 green:0.58 blue:0.96 alpha:0.10], 0.55,
-            [NSColor colorWithCalibratedRed:0.20 green:0.40 blue:0.85 alpha:0.00], 1.0,
-            nil];
-        [topBloom drawFromCenter:NSMakePoint(size * 0.50, size * 0.88) radius:0.0
-                        toCenter:NSMakePoint(size * 0.50, size * 0.80) radius:460.0
-                         options:0];
-
-        // 3. Lower-right subtle cyan-violet caustic refraction glow
-        NSGradient *caustic = [[NSGradient alloc] initWithColorsAndLocations:
-            [NSColor colorWithCalibratedRed:0.40 green:0.80 blue:1.0 alpha:0.24], 0.0,
-            [NSColor colorWithCalibratedRed:0.55 green:0.48 blue:1.0 alpha:0.08], 0.5,
-            [NSColor colorWithCalibratedRed:0.35 green:0.40 blue:0.90 alpha:0.00], 1.0,
-            nil];
-        [caustic drawFromCenter:NSMakePoint(size * 0.68, size * 0.22) radius:0.0
-                       toCenter:NSMakePoint(size * 0.62, size * 0.28) radius:360.0
-                        options:0];
-
-        // 4. Frosted inner glass acoustic lens disc
-        CGRect discRect = NSMakeRect(size/2 - 285.0, size/2 - 285.0, 570.0, 570.0);
-        NSBezierPath *disc = [NSBezierPath bezierPathWithOvalInRect:discRect];
-        NSGradient *discGrad = [[NSGradient alloc] initWithColorsAndLocations:
-            [NSColor colorWithCalibratedWhite:1.0 alpha:0.16], 0.0,
-            [NSColor colorWithCalibratedWhite:1.0 alpha:0.04], 0.55,
-            [NSColor colorWithCalibratedWhite:1.0 alpha:0.11], 1.0,
-            nil];
-        [discGrad drawInBezierPath:disc angle:-90.0];
-
-        // Concentric glass acoustic ripples
-        CGFloat radii[3] = {335.0, 285.0, 225.0};
-        CGFloat alphas[3] = {0.13, 0.28, 0.18};
-        CGFloat widths[3] = {2.5, 4.0, 2.5};
-        for (int i = 0; i < 3; i++) {
-            CGFloat r = radii[i];
-            NSBezierPath *c = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(size/2 - r, size/2 - r, r*2, r*2)];
-            [[NSColor colorWithCalibratedRed:0.86 green:0.94 blue:1.0 alpha:alphas[i]] setStroke];
-            c.lineWidth = widths[i];
-            [c stroke];
-        }
-
-        // 5. Specular Liquid Glass inner edge rim (bright top-left, delicate bottom-right)
-        NSBezierPath *rimPath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(tile, 5.0, 5.0) xRadius:(radius - 4.0) yRadius:(radius - 4.0)];
-        rimPath.lineWidth = 8.0;
-        NSGradient *rimGrad = [[NSGradient alloc] initWithColorsAndLocations:
-            [NSColor colorWithCalibratedWhite:1.0 alpha:0.52], 0.0,
-            [NSColor colorWithCalibratedWhite:1.0 alpha:0.12], 0.45,
-            [NSColor colorWithCalibratedRed:0.70 green:0.86 blue:1.0 alpha:0.28], 1.0,
-            nil];
-        CGContextSaveGState(ctx);
-        CGContextSetLineWidth(ctx, 8.0);
-        [rimPath setLineWidth:8.0];
-        // Stroke via clipped path
-        CGPathRef cgRim = CGPathCreateWithRoundedRect(CGRectInset(tile, 4.5, 4.5), radius - 4.0, radius - 4.0, NULL);
-        CGPathRef stroked = CGPathCreateCopyByStrokingPath(cgRim, NULL, 7.0, kCGLineCapRound, kCGLineJoinRound, 0);
-        CGContextAddPath(ctx, stroked);
-        CGContextClip(ctx);
-        [rimGrad drawInRect:tile angle:-90.0];
-        CGPathRelease(stroked);
-        CGPathRelease(cgRim);
-        CGContextRestoreGState(ctx);
-
-        // 6. Crisp luminous Devanagari "श्रु" glyph with soft glass elevation shadow
-        CGContextSaveGState(ctx);
-        NSShadow *glyphShadow = [[NSShadow alloc] init];
-        glyphShadow.shadowColor = [NSColor colorWithCalibratedRed:0.02 green:0.06 blue:0.16 alpha:0.55];
-        glyphShadow.shadowBlurRadius = 26.0;
-        glyphShadow.shadowOffset = NSMakeSize(0, -10.0);
-        [glyphShadow set];
-
-        NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-        para.alignment = NSTextAlignmentCenter;
-        NSFont *font = [NSFont fontWithName:@"KohinoorDevanagari-Semibold" size:310.0]
-                    ?: [NSFont systemFontOfSize:290.0 weight:NSFontWeightSemibold];
-        NSDictionary *attrs = @{
-            NSFontAttributeName: font,
-            NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:0.96 green:0.98 blue:1.0 alpha:0.97],
-            NSParagraphStyleAttributeName: para
-        };
-        NSAttributedString *str = [[NSAttributedString alloc] initWithString:@"श्रु" attributes:attrs];
-        NSSize sz = [str size];
-        [str drawInRect:NSMakeRect(0, (size - sz.height) / 2.0 - 10.0, size, sz.height + 60.0)];
-        CGContextRestoreGState(ctx);
-
         [NSGraphicsContext restoreGraphicsState];
-        [NSGraphicsContext restoreGraphicsState];
-
-        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        [png writeToFile:outPath atomically:YES];
+        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:outPath atomically:YES];
     }
     return 0;
 }
 OBJC
-
-clang -fobjc-arc -framework AppKit -framework QuartzCore "$TMP_DIR/make_icon.m" -o "$TMP_DIR/make_icon"
-"$TMP_DIR/make_icon" "$TMP_DIR/icon_1024.png"
+  clang -fobjc-arc -framework AppKit -framework QuartzCore "$TMP_DIR/make_icon.m" -o "$TMP_DIR/make_icon"
+  "$TMP_DIR/make_icon" "$TMP_DIR/icon_1024.png"
+fi
 
 for px in 16 32 128 256 512; do
   px2=$((px * 2))
