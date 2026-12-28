@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/sruti-icon.png" alt="Śruti App Icon" width="128" height="128" />
+</p>
+
 # Śruti · श्रुति
 
 **Local-first macOS voice assistant, context-aware Typeless dictation & Speak-to-Edit engine, voice cloning sidecar, multimodal CLI toolkit, and Finder Quick Actions — powered by Apple on-device Speech Recognition and Ollama Google Gemma 4 (`gemma4:e2b-it-q4_K_M`).**
@@ -108,6 +112,8 @@ Edits take effect immediately without restarting `Śruti.app`.
 
 ```text
 sruti/
+├── assets/
+│   └── sruti-icon.png             # Obsidian-and-gold lotus-microphone macOS Tahoe Liquid Glass icon
 ├── Sources/
 │   └── SrutiApp.m                 # Native macOS menu-bar app, HUD, Speech, Context & TTS client
 ├── cli/
