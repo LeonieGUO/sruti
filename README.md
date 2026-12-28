@@ -22,7 +22,7 @@
   - **Flexible Voice Timbres & Local Voice Cloning**:
     - **macOS Native Voice Picker**: choose among installed `zh-TW` / `zh-CN` / `de-DE` / `en-US` voices (auto-preferring **Premium / Enhanced / Siri** neural voices) with adjustable speech rate.
     - **Apple Personal Voice**: built-in authorization & support for macOS native on-device Personal Voice cloning.
-    - **Local Open-Source MLX Voice Cloning (`scripts/voice_server.py`)**: built-in **8-second in-app voice sample recorder** (`~/.config/sruti/voice_clone/ref.wav`) paired with an Apple Silicon MLX sidecar server (`mlx-audio` + **Qwen3-TTS 0.6B-Base** zero-shot cloning or **CustomVoice** presets), with seamless fallback to system speech.
+    - **Local Open-Source MLX Voice Cloning (`scripts/voice_server.py`)**: built-in **8-second in-app voice sample recorder** (`~/.config/sruti/voice_clone/ref.wav`) paired with an Apple Silicon MLX sidecar server (`mlx-audio` + **Qwen3-TTS 0.6B-Base** zero-shot cloning or **CustomVoice** presets), with **streaming playback (first audio in ~0.9 s)**, model warm-up at service start, and seamless fallback to system speech.
   - **Smart Voice Intent Router**: understands natural voice commands (clipboard translation/polishing/BibTeX, clipboard screenshot vision OCR/LaTeX, saving voice notes to Obsidian `Inbox/`, launching local apps) as well as multi-turn local chat.
 - **Zero-Dependency CLI Toolkit (`cli/sruti`, symlinked as `sruti` & `gemma`)**
   - `sruti "question"` / `sruti chat` — offline Q&A & multi-turn chat (with `/img <path>` vision support)

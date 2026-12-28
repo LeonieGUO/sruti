@@ -96,19 +96,28 @@ class VoiceEngine:
         self._model = load_model(self.model_id)
         print(f"[Śruti Voice] Model ready ({self.label}).", flush=True)
 
-    def synthesize(
+    def warmup(self) -> None:
+        """Load the model and run a tiny generation so the first real request is fast."""
+        try:
+            self.load()
+            if self.mode == "clone" and not (DEFAULT_REF_DIR / "ref.wav").is_file():
+                return
+            for _ in self.synthesize_stream("你好。"):
+                pass
+            print("[Śruti Voice] Warm-up done.", flush=True)
+        except Exception as exc:  # warm-up is best-effort
+            print(f"[Śruti Voice] Warm-up skipped: {exc}", flush=True)
+
+    def _build_kwargs(
         self,
         text: str,
-        ref_audio: str | None = None,
-        ref_text: str | None = None,
-        voice: str | None = None,
-        lang: str | None = None,
-        speed: float = 1.0,
-    ) -> bytes:
-        with self._lock:
-            self.load()
-            assert self._model is not None
-
+        ref_audio: str | None,
+        ref_text: str | None,
+        voice: str | None,
+        lang: str | None,
+        speed: float,
+    ) -> dict[str, Any]:
+        if True:
             kwargs: dict[str, Any] = {"text": text}
             if speed and abs(speed - 1.0) > 0.06:
                 kwargs["speed"] = float(speed)
@@ -134,6 +143,44 @@ class VoiceEngine:
                     kwargs["ref_text"] = txt
             else:
                 kwargs["voice"] = (voice or self.default_voice).strip()
+            return kwargs
+
+    def synthesize_stream(
+        self,
+        text: str,
+        ref_audio: str | None = None,
+        ref_text: str | None = None,
+        voice: str | None = None,
+        lang: str | None = None,
+        speed: float = 1.0,
+        interval: float = 1.0,
+    ):
+        """Yield raw 16-bit mono PCM chunks as soon as they are generated."""
+        import numpy as np
+
+        with self._lock:
+            self.load()
+            assert self._model is not None
+            kwargs = self._build_kwargs(text, ref_audio, ref_text, voice, lang, speed)
+            kwargs.update(stream=True, streaming_interval=float(interval))
+            for r in self._model.generate(**kwargs):
+                data = np.clip(np.asarray(r.audio, dtype=np.float32).squeeze(), -1.0, 1.0)
+                if data.size:
+                    yield (data * 32767.0).astype(np.int16).tobytes()
+
+    def synthesize(
+        self,
+        text: str,
+        ref_audio: str | None = None,
+        ref_text: str | None = None,
+        voice: str | None = None,
+        lang: str | None = None,
+        speed: float = 1.0,
+    ) -> bytes:
+        with self._lock:
+            self.load()
+            assert self._model is not None
+            kwargs = self._build_kwargs(text, ref_audio, ref_text, voice, lang, speed)
 
             # Try calling generate(); drop optional kwargs unsupported by specific model architectures
             try:
@@ -183,7 +230,7 @@ def make_handler(engine: VoiceEngine):
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path not in ("/v1/audio/speech", "/tts"):
+            if self.path not in ("/v1/audio/speech", "/tts", "/v1/audio/speech/stream"):
                 self._send_json(404, {"error": "not found"})
                 return
             try:
@@ -193,6 +240,9 @@ def make_handler(engine: VoiceEngine):
                 text = str(data.get("input") or data.get("text") or "").strip()
                 if not text:
                     self._send_json(400, {"error": "missing input text"})
+                    return
+                if self.path.endswith("/stream"):
+                    self._stream_pcm(data, text)
                     return
                 wav_bytes = engine.synthesize(
                     text=text,
@@ -210,6 +260,36 @@ def make_handler(engine: VoiceEngine):
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 
+        def _stream_pcm(self, data: dict[str, Any], text: str) -> None:
+            gen = engine.synthesize_stream(
+                text=text,
+                ref_audio=data.get("ref_audio"),
+                ref_text=data.get("ref_text"),
+                voice=data.get("voice"),
+                lang=data.get("lang"),
+                speed=float(data.get("speed") or 1.0),
+                interval=float(data.get("interval") or 1.0),
+            )
+            try:
+                first = next(gen)  # surface errors (e.g. missing ref.wav) before sending 200
+            except StopIteration:
+                self._send_json(500, {"error": "no audio generated"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/L16; rate=24000; channels=1")
+            self.send_header("X-Sample-Rate", "24000")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(first)
+                self.wfile.flush()
+                for chunk in gen:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                gen.close()  # client stopped playback; release the model lock
+            self.close_connection = True
+
     return SrutiVoiceHandler
 
 
@@ -226,7 +306,7 @@ def main() -> None:
     model_id = args.model.strip() or (DEFAULT_CLONE_MODEL if args.mode == "clone" else DEFAULT_PRESET_MODEL)
     engine = VoiceEngine(mode=args.mode, model_id=model_id, default_voice=args.voice)
     if args.preload:
-        engine.load()
+        threading.Thread(target=engine.warmup, daemon=True).start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     print(f"[Śruti Voice] Listening on http://{args.host}:{args.port} ({engine.label})", flush=True)
