@@ -1,0 +1,8 @@
+.DS_Store
+*.app/
+.env
+.env.*
+*.pem
+*.key
+*credentials*
+*secret*

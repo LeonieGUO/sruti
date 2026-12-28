@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""
+sruti — Offline Local Gemma 4 Toolkit (powered by Ollama gemma4:e2b-it-q4_K_M)
+100% local on Apple Silicon. Zero cloud upload, zero API cost, zero rate limit.
+
+Usage:
+  sruti "question"                    One-shot offline Q&A
+  sruti chat                          Multi-turn offline chat (supports /img <path>)
+  sruti ocr [image] [--latex|--table] [--copy]
+                                      Multimodal vision OCR (reads clipboard image if omitted)
+  sruti tr [zh|de|en|auto] [text|file] [--copy]
+                                      Offline DE/EN/ZH translation (reads clipboard if omitted)
+  sruti polish [text|file] [--lang zh|de|en] [--copy]
+                                      Private manuscript / dictation academic polishing
+  sruti bib [text|file] [--copy]      Convert messy references into clean BibTeX
+  sruti note <file> [--save]          Generate structured Obsidian reading note from PDF/MD/TXT
+  sruti batch <dir> [--out index.md]  Batch-classify and summarize a folder of documents
+
+Global flags:
+  --think        Enable Gemma 4 reasoning mode (off by default for instant speed)
+  --model NAME   Specify Ollama model (default: gemma4:e2b-it-q4_K_M)
+  --copy, -c     Copy output to macOS clipboard
+  --out FILE     Write output to file
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+DEFAULT_MODEL = os.environ.get("SRUTI_MODEL", os.environ.get("GEMMA_MODEL", "gemma4:e2b-it-q4_K_M"))
+
+
+def detect_obsidian_vault() -> Path:
+    env_vault = os.environ.get("OBSIDIAN_VAULT", "").strip()
+    if env_vault:
+        return Path(env_vault).expanduser()
+    obs_json = Path.home() / "Library" / "Application Support" / "obsidian" / "obsidian.json"
+    if obs_json.is_file():
+        try:
+            data = json.loads(obs_json.read_text(encoding="utf-8"))
+            vaults = data.get("vaults", {})
+            if isinstance(vaults, dict) and vaults:
+                preferred = next((v for v in vaults.values() if isinstance(v, dict) and v.get("open")), None)
+                if not preferred:
+                    preferred = next(iter(vaults.values()))
+                if isinstance(preferred, dict) and preferred.get("path"):
+                    return Path(preferred["path"])
+        except Exception:
+            pass
+    return Path.home() / "Documents" / "Obsidian"
+
+
+def pb_get() -> str:
+    try:
+        return subprocess.check_output(["pbpaste"], text=True)
+    except Exception:
+        return ""
+
+
+def pb_set(text: str) -> None:
+    try:
+        p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
+        p.communicate(text.encode("utf-8"))
+    except Exception:
+        pass
+
+
+def get_clipboard_image() -> Path | None:
+    """Save macOS clipboard image (PNG/TIFF/JPEG) to a temporary PNG file."""
+    tmp = Path(tempfile.mkstemp(prefix="sruti_clip_", suffix=".png")[1])
+    script = f'''
+    try
+        set imgData to the clipboard as «class PNGf»
+        set fp to open for access POSIX file "{tmp}" with write permission
+        write imgData to fp
+        close access fp
+        return "OK"
+    on error
+        try
+            set imgData to the clipboard as TIFF picture
+            set fp to open for access POSIX file "{tmp}" with write permission
+            write imgData to fp
+            close access fp
+            return "TIFF"
+        on error
+            return "NONE"
+        end try
+    end try
+    '''
+    try:
+        res = subprocess.check_output(["osascript", "-e", script], text=True).strip()
+        if res == "OK" and tmp.stat().st_size > 0:
+            return tmp
+        if res == "TIFF" and tmp.stat().st_size > 0:
+            png = tmp.with_suffix(".converted.png")
+            subprocess.check_call(
+                ["sips", "-s", "format", "png", str(tmp), "--out", str(png)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            tmp.unlink(missing_ok=True)
+            return png
+    except Exception:
+        pass
+    tmp.unlink(missing_ok=True)
+    return None
+
+
+def extract_text_from_file(path: Path, max_chars: int = 36000) -> str:
+    if not path.exists():
+        raise FileNotFoundError(f"找不到檔案：{path}")
+    if path.suffix.lower() == ".pdf":
+        try:
+            out = subprocess.check_output(["pdftotext", str(path), "-"], text=True, stderr=subprocess.DEVNULL)
+            if out.strip():
+                return out[:max_chars]
+        except Exception:
+            pass
+        try:
+            import fitz  # type: ignore
+
+            doc = fitz.open(str(path))
+            chunks, total = [], 0
+            for page in doc:
+                t = page.get_text("text")
+                chunks.append(t)
+                total += len(t)
+                if total >= max_chars:
+                    break
+            return "\n".join(chunks)[:max_chars]
+        except Exception:
+            pass
+        try:
+            import pypdf  # type: ignore
+
+            reader = pypdf.PdfReader(str(path))
+            chunks, total = [], 0
+            for page in reader.pages:
+                t = page.extract_text() or ""
+                chunks.append(t)
+                total += len(t)
+                if total >= max_chars:
+                    break
+            return "\n".join(chunks)[:max_chars]
+        except Exception:
+            pass
+        raise RuntimeError(f"無法提取 PDF 文字（建議安裝 poppler/pdftotext 或使用截圖 ocr 模式）：{path}")
+    return path.read_text(encoding="utf-8", errors="replace")[:max_chars]
+
+
+def read_input_text(arg_text: str | None) -> str:
+    if arg_text:
+        p = Path(arg_text).expanduser()
+        if p.is_file():
+            return extract_text_from_file(p)
+        return arg_text
+    if not sys.stdin.isatty():
+        data = sys.stdin.read()
+        if data.strip():
+            return data
+    clip = pb_get()
+    if clip.strip():
+        return clip
+    raise ValueError("未提供輸入文字，且剪貼簿為空。")
+
+
+def ollama_chat(
+    messages: list[dict],
+    model: str = DEFAULT_MODEL,
+    think: bool = False,
+    stream: bool = True,
+    temperature: float = 0.25,
+) -> str:
+    url = f"{OLLAMA_BASE}/api/chat"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": stream,
+        "think": think,
+        "options": {"temperature": temperature},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            if not stream:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("message", {}).get("content", "")
+            full = []
+            in_thinking = False
+            for raw_line in resp:
+                line = raw_line.decode("utf-8").strip()
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                msg = chunk.get("message", {})
+                thinking = msg.get("thinking") or ""
+                content = msg.get("content") or ""
+                if thinking and think:
+                    if not in_thinking:
+                        sys.stderr.write("\033[2m[思考] ")
+                        in_thinking = True
+                    sys.stderr.write(thinking)
+                    sys.stderr.flush()
+                if content:
+                    if in_thinking:
+                        sys.stderr.write("\033[0m\n")
+                        sys.stderr.flush()
+                        in_thinking = False
+                    sys.stdout.write(content)
+                    sys.stdout.flush()
+                    full.append(content)
+            if in_thinking:
+                sys.stderr.write("\033[0m\n")
+            if full and not full[-1].endswith("\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            return "".join(full)
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"無法連線到本機 Ollama ({OLLAMA_BASE})，請確認 ollama 正在運行：{e}") from e
+
+
+def finish_output(text: str, copy: bool, out_path: str | None) -> None:
+    if out_path:
+        Path(out_path).expanduser().write_text(text, encoding="utf-8")
+        sys.stderr.write(f"[已寫入] {out_path}\n")
+    if copy:
+        pb_set(text)
+        sys.stderr.write("[已複製到剪貼簿]\n")
+
+
+def cmd_ocr(args: argparse.Namespace) -> None:
+    tmp_created: Path | None = None
+    if args.image and not args.clip:
+        img_path = Path(args.image).expanduser()
+        if not img_path.is_file():
+            raise FileNotFoundError(f"找不到圖片：{img_path}")
+    else:
+        img_path = get_clipboard_image()
+        tmp_created = img_path
+        if img_path is None:
+            raise ValueError("剪貼簿裡沒有圖片！請先截圖（⌃⌘⇧4）或傳入圖片路徑：sruti ocr <圖片>")
+
+    try:
+        b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+        if args.latex:
+            prompt = (
+                "請精確辨識圖片中的文字、數學公式或語文學符號/表格，直接輸出乾淨、可直接編譯的 LaTeX 程式碼"
+                "（保留原文字與符號，不要多餘寒暄解釋）。"
+            )
+        elif args.table:
+            prompt = "請精確辨識圖片中的表格內容，完整轉換為標準 Markdown 表格（不要遺漏欄位，不要多餘開場白）。"
+        else:
+            prompt = (
+                "請精確辨識圖片中的所有文字與排版結構，輸出乾淨的 Markdown。"
+                "若有表格請用 Markdown 表格，若有公式請用 LaTeX `$...$`；只輸出整理後的內容，不要加無關開場白。"
+            )
+        if args.prompt:
+            prompt = args.prompt
+        out = ollama_chat(
+            [{"role": "user", "content": prompt, "images": [b64]}],
+            model=args.model,
+            think=args.think,
+            stream=not args.quiet,
+            temperature=0.1,
+        )
+        finish_output(out, args.copy, args.out)
+    finally:
+        if tmp_created:
+            tmp_created.unlink(missing_ok=True)
+
+
+def cmd_tr(args: argparse.Namespace) -> None:
+    lang_map = {
+        "zh": "自然流暢的繁體中文（保留學術專有名詞）",
+        "zh-cn": "自然流畅的简体中文（保留学术专有名词）",
+        "de": "präzises, akademisches Deutsch",
+        "en": "clear, idiomatic academic English",
+    }
+    target = args.target.lower()
+    text = read_input_text(args.text)
+    if target == "auto":
+        cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+        target = "en" if cjk > len(text) * 0.25 else "zh"
+    target_desc = lang_map.get(target, target)
+    sys_prompt = (
+        f"你是一位精通中、英、德文與人文語文學的專業翻譯。請將使用者提供的文字精確翻譯為{target_desc}。"
+        "只輸出譯文，不加多餘解釋或前後綴，保留原有段落與 Markdown 格式。"
+    )
+    out = ollama_chat(
+        [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": text},
+        ],
+        model=args.model,
+        think=args.think,
+        stream=not args.quiet,
+        temperature=0.2,
+    )
+    finish_output(out, args.copy, args.out)
+
+
+def cmd_polish(args: argparse.Namespace) -> None:
+    text = read_input_text(args.text)
+    lang_hint = {
+        "zh": "繁體中文學術書面語（曉暢明白的現代漢語，保留專有名詞與原意，避免假古董文言腔）",
+        "de": "präzises, stilsicheres akademisches Deutsch",
+        "en": "clear, formal academic English",
+        "auto": "與原文相同的語言之嚴謹學術書面語（若為中文，使用曉暢明白的現代繁體中文，保留專業術語）",
+    }.get(args.lang.lower(), "嚴謹學術書面語")
+    sys_prompt = (
+        f"你是一位人文與語文學期刊編輯。請將使用者的草稿或口述記錄潤飾為{lang_hint}："
+        "修正語病、贅字與標點，強化邏輯銜接，但絕不竄改原意、不憑空杜撰引文或事實。"
+        "只輸出潤飾後的正文。"
+    )
+    out = ollama_chat(
+        [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": text},
+        ],
+        model=args.model,
+        think=args.think,
+        stream=not args.quiet,
+        temperature=0.2,
+    )
+    finish_output(out, args.copy, args.out)
+
+
+def cmd_bib(args: argparse.Namespace) -> None:
+    text = read_input_text(args.text)
+    sys_prompt = (
+        "你是 BibTeX / BibLaTeX 專家。請將使用者提供的書目或參考文獻文字轉換為標準、規範的 BibTeX 條目。"
+        "規則：citation key 用 `AuthorYearKeyword` 格式；作者用 `Last, First and Last2, First2`；"
+        "保留原始語言書名與變音符號（如 ā, ī, ū, ś, ṣ, ṇ, ṭ, ä, ö, ü）；不確定欄位不要編造；"
+        "只輸出 ```bibtex ... ``` 程式碼區塊。"
+    )
+    out = ollama_chat(
+        [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": text},
+        ],
+        model=args.model,
+        think=args.think,
+        stream=not args.quiet,
+        temperature=0.1,
+    )
+    finish_output(out, args.copy, args.out)
+
+
+def cmd_note(args: argparse.Namespace) -> None:
+    src = Path(args.file).expanduser()
+    text = extract_text_from_file(src, max_chars=36000)
+    today = datetime.date.today().isoformat()
+    sys_prompt = (
+        "你是學術研究助手。請閱讀這份文獻內容，用繁體中文生成一份適合直接存進 Obsidian 的結構化讀書卡片 Markdown：\n"
+        f'1. 開頭必須包含 YAML frontmatter（title、date: {today}、source: "{src.name}"、tags: [3-6 個簡短標籤]）。\n'
+        "2. 包含段落：`## 一句話總結`、`## 核心論點與章節脈絡`、`## 關鍵術語與概念`、`## 值得延伸追問的問題`。\n"
+        "3. 嚴格根據原文內容整理，不捏造原文沒有的頁碼或引文。"
+    )
+    out = ollama_chat(
+        [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"檔名：{src.name}\n\n{text}"},
+        ],
+        model=args.model,
+        think=args.think,
+        stream=not args.quiet,
+        temperature=0.2,
+    )
+    out_path = args.out
+    if args.save and not out_path:
+        inbox = detect_obsidian_vault() / "Inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", src.stem).strip() or "note"
+        out_path = str(inbox / f"{safe_stem} - 讀書筆記.md")
+    finish_output(out, args.copy, out_path)
+
+
+def cmd_batch(args: argparse.Namespace) -> None:
+    folder = Path(args.dir).expanduser()
+    if not folder.is_dir():
+        raise NotADirectoryError(f"找不到資料夾：{folder}")
+    files = sorted(
+        p
+        for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in {".md", ".txt", ".pdf"} and not p.name.startswith(".")
+    )
+    if not files:
+        print("資料夾內沒有可處理的 .md / .txt / .pdf 檔案。")
+        return
+    rows = [
+        f"# 批次文獻索引（{folder.name}）",
+        f"> 生成時間：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} · 本機模型 `{args.model}`",
+        "",
+        "| 檔案 | 主題分類 | 一句話摘要 |",
+        "| :--- | :--- | :--- |",
+    ]
+    for idx, f in enumerate(files, 1):
+        sys.stderr.write(f"[{idx}/{len(files)}] 處理中：{f.name}\n")
+        try:
+            content = extract_text_from_file(f, max_chars=8000)
+            resp = (
+                ollama_chat(
+                    [
+                        {
+                            "role": "system",
+                            "content": "請用繁體中文回覆，格式嚴格為 `分類 | 一句話摘要（40字內）`，不要換行、不要多餘符號。",
+                        },
+                        {"role": "user", "content": f"檔名：{f.name}\n\n{content}"},
+                    ],
+                    model=args.model,
+                    think=False,
+                    stream=False,
+                    temperature=0.1,
+                )
+                .strip()
+                .replace("\n", " ")
+            )
+            if "|" in resp:
+                cat, summ = [s.strip() for s in resp.split("|", 1)]
+            else:
+                cat, summ = "未分類", resp
+            rows.append(f"| `{f.name}` | {cat} | {summ} |")
+        except Exception as e:
+            rows.append(f"| `{f.name}` | 讀取失敗 | {e} |")
+    result = "\n".join(rows) + "\n"
+    if not args.quiet:
+        print(result)
+    finish_output(result, args.copy, args.out)
+
+
+def cmd_chat(args: argparse.Namespace) -> None:
+    history: list[dict] = [
+        {
+            "role": "system",
+            "content": "你是 Śruti（श्रुति），運行在使用者本機 Mac 上的離線學術與寫作助手（Google Gemma 4）。請預設使用簡潔、準確的繁體中文回覆。",
+        }
+    ]
+    print(f"Śruti 離線對話（模型：{args.model} · 輸入 /img <路徑> 附加圖片，/clear 清空，/exit 離開）")
+    pending_images: list[str] = []
+    while True:
+        try:
+            line = input("\n你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n再見！")
+            break
+        if not line:
+            continue
+        if line in {"/exit", "/quit", "exit", "quit"}:
+            break
+        if line == "/clear":
+            history = history[:1]
+            pending_images.clear()
+            print("[已清空對話]")
+            continue
+        if line.startswith("/img "):
+            p = Path(line[5:].strip().strip("'\"")).expanduser()
+            if p.is_file():
+                pending_images.append(base64.b64encode(p.read_bytes()).decode("ascii"))
+                print(f"[已附加圖片：{p.name}，請輸入問題]")
+            else:
+                print(f"[找不到圖片：{p}]")
+            continue
+        msg: dict = {"role": "user", "content": line}
+        if pending_images:
+            msg["images"] = pending_images[:]
+            pending_images.clear()
+        history.append(msg)
+        sys.stdout.write("Śruti> ")
+        sys.stdout.flush()
+        reply = ollama_chat(history, model=args.model, think=args.think, stream=True)
+        history.append({"role": "assistant", "content": reply})
+
+
+def main() -> None:
+    known_cmds = {"ocr", "tr", "polish", "bib", "note", "batch", "chat", "-h", "--help"}
+    if len(sys.argv) > 1 and sys.argv[1] not in known_cmds and not sys.argv[1].startswith("-"):
+        prompt = " ".join(sys.argv[1:])
+        ollama_chat(
+            [
+                {"role": "system", "content": "請用簡潔、準確的繁體中文回覆。"},
+                {"role": "user", "content": prompt},
+            ],
+            model=DEFAULT_MODEL,
+            think=False,
+            stream=True,
+        )
+        return
+
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama 模型（預設 {DEFAULT_MODEL}）")
+    parent.add_argument("--think", action="store_true", help="開啟 Gemma 4 思考推理模式")
+    parent.add_argument("--copy", "-c", action="store_true", help="將結果複製到剪貼簿")
+    parent.add_argument("--out", "-o", help="將結果寫入指定檔案")
+    parent.add_argument("--quiet", "-q", action="store_true", help="不印出到標準輸出（配合 --copy / --out）")
+
+    parser = argparse.ArgumentParser(
+        prog="sruti",
+        description="Śruti（श्रुति）— 本機離線 Gemma 4 多功能助手（0 費用、100% 離線隱私、支援看圖）",
+        parents=[parent],
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_ocr = sub.add_parser("ocr", parents=[parent], help="本機看圖轉 Markdown / LaTeX / 表格（省略路徑自動讀剪貼簿截圖）")
+    p_ocr.add_argument("image", nargs="?", help="圖片路徑（省略則讀剪貼簿圖片）")
+    p_ocr.add_argument("--clip", action="store_true", help="強制從剪貼簿讀取截圖")
+    p_ocr.add_argument("--latex", action="store_true", help="輸出 LaTeX 程式碼")
+    p_ocr.add_argument("--table", action="store_true", help="輸出 Markdown 表格")
+    p_ocr.add_argument("--prompt", help="自訂提問指令")
+    p_ocr.set_defaults(func=cmd_ocr)
+
+    p_tr = sub.add_parser("tr", parents=[parent], help="離線德/英/中翻譯（省略文字自動翻剪貼簿）")
+    p_tr.add_argument("target", nargs="?", default="auto", help="目標語言：auto / zh / de / en")
+    p_tr.add_argument("text", nargs="?", help="文字或檔案路徑（省略則讀剪貼簿）")
+    p_tr.set_defaults(func=cmd_tr)
+
+    p_pol = sub.add_parser("polish", parents=[parent], help="私密草稿 / 語音稿本機學術潤飾（省略文字讀剪貼簿）")
+    p_pol.add_argument("text", nargs="?", help="文字或檔案路徑（省略則讀剪貼簿）")
+    p_pol.add_argument("--lang", default="auto", help="輸出語言：auto / zh / de / en")
+    p_pol.set_defaults(func=cmd_polish)
+
+    p_bib = sub.add_parser("bib", parents=[parent], help="將書目/引文轉成標準 BibTeX（省略則讀剪貼簿）")
+    p_bib.add_argument("text", nargs="?", help="文字或檔案路徑（省略則讀剪貼簿）")
+    p_bib.set_defaults(func=cmd_bib)
+
+    p_note = sub.add_parser("note", parents=[parent], help="從 PDF/MD/TXT 生成 Obsidian 讀書卡片")
+    p_note.add_argument("file", help="本機 PDF / Markdown / TXT 檔案路徑")
+    p_note.add_argument("--save", action="store_true", help="直接存進 Obsidian Vault 的 Inbox/ 資料夾")
+    p_note.set_defaults(func=cmd_note)
+
+    p_batch = sub.add_parser("batch", parents=[parent], help="批次摘要與分類資料夾內的文獻/筆記")
+    p_batch.add_argument("dir", help="目標資料夾路徑")
+    p_batch.set_defaults(func=cmd_batch)
+
+    p_chat = sub.add_parser("chat", parents=[parent], help="多輪離線對話（支援 /img 附加圖片）")
+    p_chat.set_defaults(func=cmd_chat)
+
+    args = parser.parse_args()
+    if not args.cmd:
+        cmd_chat(args)
+    else:
+        args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stderr.write(f"錯誤：{exc}\n")
+        sys.exit(1)
