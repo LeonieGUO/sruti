@@ -44,6 +44,9 @@ static NSString *const kSrutiVoiceCloneSampleText =
 @property (nonatomic, readonly) NSString *edgeTTSBinaryPath;
 @property (nonatomic, assign) float speechRateMultiplier;    // 0.85 - 1.25
 @property (nonatomic, assign) BOOL useLocalVoiceClone;
+@property (nonatomic, assign) BOOL wakeWordEnabled;
+@property (nonatomic, copy) NSString *wakeWordPhrase;
+@property (nonatomic, assign) BOOL wakeGreetingEnabled;
 @property (nonatomic, readonly) NSURL *obsidianInboxURL;
 @property (nonatomic, readonly) NSURL *configDirURL;
 @property (nonatomic, readonly) NSURL *dictionaryFileURL;
@@ -186,6 +189,27 @@ static NSString *const kSrutiVoiceCloneSampleText =
 }
 - (void)setUseLocalVoiceClone:(BOOL)useLocalVoiceClone {
     [NSUserDefaults.standardUserDefaults setBool:useLocalVoiceClone forKey:@"sruti.useLocalVoiceClone"];
+}
+- (BOOL)wakeWordEnabled {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"sruti.wakeWordEnabled"];
+}
+- (void)setWakeWordEnabled:(BOOL)wakeWordEnabled {
+    [NSUserDefaults.standardUserDefaults setBool:wakeWordEnabled forKey:@"sruti.wakeWordEnabled"];
+}
+- (NSString *)wakeWordPhrase {
+    NSString *v = [NSUserDefaults.standardUserDefaults stringForKey:@"sruti.wakeWordPhrase"];
+    return v.length > 0 ? v : @"Hi Śruti";
+}
+- (void)setWakeWordPhrase:(NSString *)wakeWordPhrase {
+    NSString *clean = [wakeWordPhrase stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    [NSUserDefaults.standardUserDefaults setObject:(clean.length > 0 ? clean : @"Hi Śruti") forKey:@"sruti.wakeWordPhrase"];
+}
+- (BOOL)wakeGreetingEnabled {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"sruti.wakeGreetingEnabled"];
+    return v ? [v boolValue] : YES;
+}
+- (void)setWakeGreetingEnabled:(BOOL)wakeGreetingEnabled {
+    [NSUserDefaults.standardUserDefaults setBool:wakeGreetingEnabled forKey:@"sruti.wakeGreetingEnabled"];
 }
 - (NSURL *)configDirURL {
     return [NSFileManager.defaultManager.homeDirectoryForCurrentUser URLByAppendingPathComponent:@".config/sruti" isDirectory:YES];
@@ -856,6 +880,326 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 @end
 
+// MARK: - On-Device "Hi Śruti" Hands-Free Wake Word Controller
+
+@interface SrutiWakeWordController : NSObject
+@property (nonatomic, readonly) BOOL isRunning;
+@property (nonatomic, copy) NSString *wakePhrase;
+@property (nonatomic, copy) NSString *localeIdentifier;
+@property (nonatomic, copy) void (^onWakeDetected)(NSString *trailingCommand);
+@property (nonatomic, copy) void (^onError)(NSString *message);
+- (void)start;
+- (void)stop;
+@end
+
+@implementation SrutiWakeWordController {
+    AVAudioEngine *_audioEngine;
+    SFSpeechRecognizer *_recognizer;
+    SFSpeechAudioBufferRecognitionRequest *_request;
+    SFSpeechRecognitionTask *_task;
+    NSTimer *_rotateTimer;
+    NSTimer *_handoffTimer;
+    NSUInteger _generation;
+    BOOL _isRunning;
+    BOOL _wakeArmed;
+    NSString *_pendingTrailing;
+    NSDate *_lastTriggerDate;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _wakePhrase = @"Hi Śruti";
+        _localeIdentifier = @"zh-TW";
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(handleAudioConfigChange:)
+                                                   name:AVAudioEngineConfigurationChangeNotification
+                                                 object:nil];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                           selector:@selector(handleSystemWake:)
+                                                               name:NSWorkspaceDidWakeNotification
+                                                             object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    [self stop];
+}
+
+- (BOOL)isRunning { return _isRunning; }
+
+- (void)handleAudioConfigChange:(NSNotification *)note {
+    if (!_isRunning || note.object != _audioEngine) return;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (!s || !s->_isRunning) return;
+        [s stop];
+        [s start];
+    });
+}
+
+- (void)handleSystemWake:(NSNotification *)note {
+    (void)note;
+    if (!_isRunning) return;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (!s || !s->_isRunning) return;
+        [s stop];
+        [s start];
+    });
+}
+
+- (NSString *)normalizeForWake:(NSString *)raw {
+    if (raw.length == 0) return @"";
+    NSMutableString *m = [raw mutableCopy];
+    CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformStripDiacritics, false);
+    NSString *low = [m lowercaseString];
+    NSCharacterSet *strip = [NSCharacterSet characterSetWithCharactersInString:@",.!?;:'\"，。！？、；：「」『』（）()-—…\n\r\t"];
+    NSArray<NSString *> *parts = [low componentsSeparatedByCharactersInSet:strip];
+    NSString *joined = [parts componentsJoinedByString:@" "];
+    NSRegularExpression *wsRe = [NSRegularExpression regularExpressionWithPattern:@"\\s+" options:0 error:nil];
+    return [[wsRe stringByReplacingMatchesInString:joined options:0 range:NSMakeRange(0, joined.length) withTemplate:@" "]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+}
+
+- (BOOL)matchWakeInTranscript:(NSString *)rawTranscript trailingOut:(NSString **)outTrailing {
+    if (rawTranscript.length == 0) return NO;
+    NSString *norm = [self normalizeForWake:rawTranscript];
+    if (norm.length == 0) return NO;
+    NSString *compact = [norm stringByReplacingOccurrencesOfString:@" " withString:@""];
+
+    // 1. Check exact normalized user wake phrase first (supports arbitrary custom wake words!)
+    NSString *customNorm = [self normalizeForWake:self.wakePhrase];
+    NSString *customCompact = [customNorm stringByReplacingOccurrencesOfString:@" " withString:@""];
+    if (customCompact.length >= 2) {
+        NSRange r = [norm rangeOfString:customNorm options:NSBackwardsSearch];
+        if (r.location != NSNotFound) {
+            if (outTrailing) {
+                NSString *tail = [norm substringFromIndex:NSMaxRange(r)];
+                *outTrailing = [tail stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            }
+            return YES;
+        }
+        NSRange rc = [compact rangeOfString:customCompact options:NSBackwardsSearch];
+        if (rc.location != NSNotFound) {
+            if (outTrailing) {
+                *outTrailing = [compact substringFromIndex:NSMaxRange(rc)];
+            }
+            return YES;
+        }
+    }
+
+    // 2. If configured phrase targets Śruti / Sruti, also match common on-device ASR phonetic spellings
+    BOOL isSrutiFamily = (customCompact.length == 0) ||
+                         [customCompact containsString:@"sruti"] ||
+                         [customCompact containsString:@"shruti"] ||
+                         [customCompact containsString:@"舒提"] ||
+                         [customCompact containsString:@"蘇提"];
+    if (!isSrutiFamily) return NO;
+
+    static NSRegularExpression *srutiRe = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *prefixes = @"(?:hi|hey|ok|okay|hello|hallo|halo|high|嗨|嘿|海|哈囉|哈嘍|你好|您好)";
+        NSString *cores = @"(?:sruti|shruti|shruthi|sruthi|shrooti|sruty|shruty|schruti|schroti|"
+                          @"ruti|rudy|trudi|trudy|fruity|shooty|snooty|rooty|suti|shuti|surety|sri\\s*ti|"
+                          @"舒提|蘇提|書提|樹提|斯魯提|施魯提|師魯提|舒婷|淑婷|蘇婷|思提|如提|許提|緒提|疏提|殊提|雪提|路提|魯提|斯提|術提)";
+        NSString *pat = [NSString stringWithFormat:@"%@\\s*%@", prefixes, cores];
+        srutiRe = [NSRegularExpression regularExpressionWithPattern:pat options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    NSArray<NSTextCheckingResult *> *matches = [srutiRe matchesInString:norm options:0 range:NSMakeRange(0, norm.length)];
+    if (matches.count == 0) return NO;
+    NSTextCheckingResult *last = matches.lastObject;
+    if (outTrailing) {
+        NSString *tail = [norm substringFromIndex:NSMaxRange(last.range)];
+        *outTrailing = [tail stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    return YES;
+}
+
+- (void)start {
+    if (_isRunning) return;
+    if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized) return;
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return;
+
+    NSLocale *locale = [NSLocale localeWithLocaleIdentifier:(self.localeIdentifier ?: @"zh-TW")];
+    _recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
+    if (!_recognizer || !_recognizer.isAvailable) {
+        if (self.onError) self.onError(@"待命喚醒無法啟動：系統語音辨識目前不可用");
+        return;
+    }
+
+    _audioEngine = [[AVAudioEngine alloc] init];
+    AVAudioInputNode *inputNode = _audioEngine.inputNode;
+    AVAudioFormat *format = [inputNode inputFormatForBus:0];
+    if (!format || format.sampleRate <= 0 || format.channelCount == 0) {
+        format = [inputNode outputFormatForBus:0];
+    }
+    AVAudioFormat *tapFormat = (format && format.sampleRate > 0 && format.channelCount > 0) ? format : nil;
+    [inputNode removeTapOnBus:0];
+
+    __weak typeof(self) ws = self;
+    [inputNode installTapOnBus:0 bufferSize:2048 format:tapFormat block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        (void)when;
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        SFSpeechAudioBufferRecognitionRequest *req = nil;
+        @synchronized(s) {
+            req = s->_request;
+        }
+        if (req) [req appendAudioPCMBuffer:buffer];
+    }];
+
+    [_audioEngine prepare];
+    NSError *err = nil;
+    if (![_audioEngine startAndReturnError:&err]) {
+        [self stop];
+        if (self.onError) self.onError([NSString stringWithFormat:@"待命喚醒啟動失敗：%@", err.localizedDescription]);
+        return;
+    }
+
+    _isRunning = YES;
+    _wakeArmed = NO;
+    _pendingTrailing = @"";
+    [self beginRecognitionCycle];
+}
+
+- (void)beginRecognitionCycle {
+    if (!_isRunning || !_recognizer) return;
+    [_rotateTimer invalidate];
+    _rotateTimer = nil;
+    [_handoffTimer invalidate];
+    _handoffTimer = nil;
+    _wakeArmed = NO;
+    _pendingTrailing = @"";
+    _generation++;
+    NSUInteger gen = _generation;
+
+    @synchronized(self) {
+        [_request endAudio];
+        _request = nil;
+    }
+    [_task cancel];
+    _task = nil;
+
+    SFSpeechAudioBufferRecognitionRequest *req = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+    req.shouldReportPartialResults = YES;
+    NSMutableArray<NSString *> *hints = [@[
+        @"Hi Śruti", @"Hey Śruti", @"Hi Sruti", @"Hey Sruti",
+        @"Śruti", @"Sruti", @"Shruti", @"嗨 Śruti", @"嘿 Śruti", @"嗨舒提", @"嘿舒提"
+    ] mutableCopy];
+    if (self.wakePhrase.length > 0) [hints insertObject:self.wakePhrase atIndex:0];
+    req.contextualStrings = hints;
+    if (_recognizer.supportsOnDeviceRecognition) {
+        req.requiresOnDeviceRecognition = YES;
+    }
+
+    @synchronized(self) {
+        _request = req;
+    }
+
+    __weak typeof(self) ws = self;
+    _task = [_recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (!s || !s->_isRunning || gen != s->_generation) return;
+
+            if (result) {
+                NSString *txt = result.bestTranscription.formattedString ?: @"";
+                NSString *trailing = nil;
+                if ([s matchWakeInTranscript:txt trailingOut:&trailing]) {
+                    if (s->_lastTriggerDate && [[NSDate date] timeIntervalSinceDate:s->_lastTriggerDate] < 2.8) {
+                        return;
+                    }
+                    s->_wakeArmed = YES;
+                    s->_pendingTrailing = trailing ?: @"";
+                    // Wait briefly (0.55s if bare wake word, 1.4s if user continues speaking a command in one breath)
+                    NSTimeInterval waitSec = (s->_pendingTrailing.length >= 2) ? 1.40 : 0.55;
+                    [s->_handoffTimer invalidate];
+                    s->_handoffTimer = [NSTimer scheduledTimerWithTimeInterval:waitSec repeats:NO block:^(NSTimer *t) {
+                        (void)t;
+                        [ws fireWakeHandoffForGeneration:gen];
+                    }];
+                    if (result.isFinal) {
+                        [s fireWakeHandoffForGeneration:gen];
+                    }
+                    return;
+                }
+                if (result.isFinal) {
+                    [s beginRecognitionCycle];
+                }
+            }
+            if (error) {
+                if (error.code == 216) return; // Cancelled intentionally
+                if (s->_wakeArmed) {
+                    [s fireWakeHandoffForGeneration:gen];
+                    return;
+                }
+                // Quietly recycle on silence timeout (code 1110) or transient end-of-speech
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    __strong typeof(ws) st = ws;
+                    if (st && st->_isRunning && gen == st->_generation) {
+                        [st beginRecognitionCycle];
+                    }
+                });
+            }
+        });
+    }];
+
+    // Proactively rotate before Apple Speech's ~60s task cap while keeping AVAudioEngine running smoothly
+    _rotateTimer = [NSTimer scheduledTimerWithTimeInterval:45.0 repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        __strong typeof(ws) s = ws;
+        if (s && s->_isRunning && !s->_wakeArmed && gen == s->_generation) {
+            [s beginRecognitionCycle];
+        }
+    }];
+}
+
+- (void)fireWakeHandoffForGeneration:(NSUInteger)gen {
+    if (!_isRunning || !_wakeArmed || gen != _generation) return;
+    NSString *cmd = [_pendingTrailing copy] ?: @"";
+    _wakeArmed = NO;
+    _pendingTrailing = @"";
+    _lastTriggerDate = [NSDate date];
+    // Tear down wake engine cleanly BEFORE handing microphone over to active listening
+    [self stop];
+    if (self.onWakeDetected) {
+        self.onWakeDetected(cmd);
+    }
+}
+
+- (void)stop {
+    _generation++;
+    _isRunning = NO;
+    _wakeArmed = NO;
+    _pendingTrailing = @"";
+    [_rotateTimer invalidate];
+    _rotateTimer = nil;
+    [_handoffTimer invalidate];
+    _handoffTimer = nil;
+
+    @synchronized(self) {
+        [_request endAudio];
+        _request = nil;
+    }
+    [_task cancel];
+    _task = nil;
+
+    if (_audioEngine) {
+        if (_audioEngine.isRunning) [_audioEngine stop];
+        [_audioEngine.inputNode removeTapOnBus:0];
+        [_audioEngine reset];
+        _audioEngine = nil;
+    }
+}
+@end
+
 // MARK: - Ollama Streaming Client
 
 @interface SrutiOllamaClient : NSObject <NSURLSessionDataDelegate>
@@ -1003,12 +1347,17 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)beginUtterance;
 - (void)feedText:(NSString *)delta;
 - (void)endUtterance;
+- (void)prewarmWakeGreeting;
+- (void)playWakeGreetingWithCompletion:(nullable void (^)(void))completion;
 - (void)stop;
 @end
 
 @implementation SrutiSpeaker {
     AVSpeechSynthesizer *_synth;
     AVAudioPlayer *_player;
+    AVAudioPlayer *_greetingPlayer;
+    void (^_greetingCompletion)(void);
+    AVSpeechUtterance *_greetingUtterance;
     NSURLSessionDataTask *_ttsTask;
     // Streaming clone playback (PCM16 mono 24 kHz -> AVAudioPlayerNode)
     NSURLSession *_streamSession;
@@ -1775,14 +2124,158 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _ttsTask = nil;
     if (_player.isPlaying) [_player stop];
     _player = nil;
+    if (_greetingPlayer.isPlaying) [_greetingPlayer stop];
+    _greetingPlayer = nil;
+    _greetingCompletion = nil;
+    _greetingUtterance = nil;
     if (_synth.isSpeaking) [_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     if (self.onStateChange) self.onStateChange(NO);
+}
+
+// MARK: Instant Cached Siri-Style Wake Greeting
+
+- (void)wakeGreetingSpecLang:(NSString **)outLang text:(NSString **)outText voice:(NSString **)outVoice cacheURL:(NSURL **)outURL {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    NSString *loc = cfg.localeIdentifier ?: @"zh-TW";
+    NSString *lang = @"zh";
+    NSString *text = @"我在，請問要做什麼？";
+    NSString *voice = cfg.edgeVoiceName.length > 0 ? cfg.edgeVoiceName : @"zh-CN-XiaoxiaoNeural";
+    if ([loc hasPrefix:@"en"]) {
+        lang = @"en";
+        text = @"I'm here. What can I do for you?";
+        voice = cfg.edgeVoiceEn;
+    } else if ([loc hasPrefix:@"de"]) {
+        lang = @"de";
+        text = @"Ich bin da. Womit kann ich helfen?";
+        voice = cfg.edgeVoiceDe;
+    }
+    [NSFileManager.defaultManager createDirectoryAtURL:cfg.configDirURL withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *cache = [cfg.configDirURL URLByAppendingPathComponent:[NSString stringWithFormat:@"wake_greeting_%@.mp3", lang]];
+    if (outLang) *outLang = lang;
+    if (outText) *outText = text;
+    if (outVoice) *outVoice = voice;
+    if (outURL) *outURL = cache;
+}
+
+- (void)prewarmWakeGreeting {
+    SrutiConfig *cfg = SrutiConfig.shared;
+    NSString *bin = cfg.edgeTTSBinaryPath;
+    if (bin.length == 0) return;
+    NSString *text = nil, *voice = nil;
+    NSURL *cacheURL = nil;
+    [self wakeGreetingSpecLang:nil text:&text voice:&voice cacheURL:&cacheURL];
+    if ([NSFileManager.defaultManager fileExistsAtPath:cacheURL.path]) return;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *uid = NSUUID.UUID.UUIDString;
+        NSString *txtPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_greet_%@.txt", uid]];
+        NSString *tmpMp3 = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_greet_%@.mp3", uid]];
+        [text writeToFile:txtPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:bin];
+        task.arguments = @[@"--no-progress", @"--voice", voice, @"--rate", @"+6%", @"--file", txtPath, @"--write-media", tmpMp3];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        if ([task launchAndReturnError:nil]) {
+            [task waitUntilExit];
+            NSData *d = (task.terminationStatus == 0) ? [NSData dataWithContentsOfFile:tmpMp3] : nil;
+            if (d.length > 200) [d writeToURL:cacheURL atomically:YES];
+        }
+        [NSFileManager.defaultManager removeItemAtPath:txtPath error:nil];
+        [NSFileManager.defaultManager removeItemAtPath:tmpMp3 error:nil];
+    });
+}
+
+- (void)playWakeGreetingWithCompletion:(void (^)(void))completion {
+    [self stop];
+    NSString *text = nil, *voice = nil;
+    NSURL *cacheURL = nil;
+    [self wakeGreetingSpecLang:nil text:&text voice:&voice cacheURL:&cacheURL];
+
+    NSData *cached = [NSData dataWithContentsOfURL:cacheURL];
+    if (cached.length > 200) {
+        [self playGreetingAudioData:cached fallbackText:text completion:completion];
+        return;
+    }
+
+    NSString *bin = SrutiConfig.shared.edgeTTSBinaryPath;
+    if (bin.length == 0) {
+        [self playGreetingWithSystemVoice:text completion:completion];
+        return;
+    }
+
+    NSUInteger gen = _streamGeneration;
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *uid = NSUUID.UUID.UUIDString;
+        NSString *txtPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_greet_%@.txt", uid]];
+        NSString *tmpMp3 = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_greet_%@.mp3", uid]];
+        [text writeToFile:txtPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:bin];
+        task.arguments = @[@"--no-progress", @"--voice", voice, @"--rate", @"+6%", @"--file", txtPath, @"--write-media", tmpMp3];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        NSData *mp3 = nil;
+        if ([task launchAndReturnError:nil]) {
+            [task waitUntilExit];
+            if (task.terminationStatus == 0) mp3 = [NSData dataWithContentsOfFile:tmpMp3];
+        }
+        [NSFileManager.defaultManager removeItemAtPath:txtPath error:nil];
+        [NSFileManager.defaultManager removeItemAtPath:tmpMp3 error:nil];
+        if (mp3.length > 200) [mp3 writeToURL:cacheURL atomically:YES];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (!s || gen != s->_streamGeneration) return;
+            if (mp3.length > 200) {
+                [s playGreetingAudioData:mp3 fallbackText:text completion:completion];
+            } else {
+                [s playGreetingWithSystemVoice:text completion:completion];
+            }
+        });
+    });
+}
+
+- (void)playGreetingAudioData:(NSData *)data fallbackText:(NSString *)text completion:(void (^)(void))completion {
+    NSError *err = nil;
+    _greetingPlayer = [[AVAudioPlayer alloc] initWithData:data error:&err];
+    if (!_greetingPlayer || err) {
+        _greetingPlayer = nil;
+        [self playGreetingWithSystemVoice:text completion:completion];
+        return;
+    }
+    _greetingCompletion = [completion copy];
+    _greetingPlayer.delegate = self;
+    [_greetingPlayer prepareToPlay];
+    if (self.onStateChange) self.onStateChange(YES);
+    [_greetingPlayer play];
+}
+
+- (void)playGreetingWithSystemVoice:(NSString *)text completion:(void (^)(void))completion {
+    AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
+    utt.voice = [self bestSystemVoiceForText:text];
+    utt.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04f;
+    _greetingUtterance = utt;
+    _greetingCompletion = [completion copy];
+    if (!_liveUtterances) _liveUtterances = [NSMutableSet set];
+    [_liveUtterances addObject:utt];
+    if (self.onStateChange) self.onStateChange(YES);
+    [_synth speakUtterance:utt];
 }
 
 - (void)systemUtteranceEnded:(AVSpeechUtterance *)utterance {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (![self->_liveUtterances containsObject:utterance]) return; // stale callback from a stopped utterance
         [self->_liveUtterances removeObject:utterance];
+        if (utterance == self->_greetingUtterance) {
+            self->_greetingUtterance = nil;
+            void (^cb)(void) = self->_greetingCompletion;
+            self->_greetingCompletion = nil;
+            [self finishIfDone];
+            if (cb) cb();
+            return;
+        }
         [self finishIfDone];
     });
 }
@@ -1798,8 +2291,16 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
-    (void)player; (void)flag;
+    (void)flag;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (player == self->_greetingPlayer) {
+            self->_greetingPlayer = nil;
+            void (^cb)(void) = self->_greetingCompletion;
+            self->_greetingCompletion = nil;
+            if (self.onStateChange) self.onStateChange(NO);
+            if (cb) cb();
+            return;
+        }
         self->_player = nil;
         [self pumpEdgeSlots];
         [self finishIfDone];
@@ -3040,12 +3541,17 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     NSStatusItem *_statusItem;
     SrutiHotKeyManager *_hotKeys;
     SrutiSpeechController *_speech;
+    SrutiWakeWordController *_wakeWord;
     SrutiOllamaClient *_ollama;
     SrutiSpeaker *_speaker;
     SrutiHUDPanel *_hud;
     NSMutableArray<NSDictionary *> *_history;
     BOOL _ollamaHealthy;
     BOOL _voiceServerHealthy;
+    BOOL _isSpeaking;
+    BOOL _isHandlingWakeGreeting;
+    BOOL _isProcessingLLM;
+    NSTimer *_wakeResumeTimer;
     NSString *_voiceServerEngine;
     NSNumber *_activeOneShotMode;
     SrutiAppContext *_capturedAppContext;
@@ -3070,6 +3576,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
 
     _hotKeys = [[SrutiHotKeyManager alloc] init];
     _speech = [[SrutiSpeechController alloc] init];
+    _wakeWord = [[SrutiWakeWordController alloc] init];
     _ollama = [[SrutiOllamaClient alloc] init];
     _speaker = [[SrutiSpeaker alloc] init];
     _hud = [[SrutiHUDPanel alloc] init];
@@ -3083,6 +3590,10 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     [self refreshHealth];
     if ([NSProcessInfo.processInfo.environment[@"SRUTI_SHOW_HUD"] isEqualToString:@"1"]) {
         [_hud presentAnimated];
+    }
+    if (SrutiConfig.shared.wakeWordEnabled) {
+        [_speaker prewarmWakeGreeting];
+        [self ensureWakeWordPermissionsAndStart:NO];
     }
 
     // Rebuild the voice menu when personal/system voices become available
@@ -3112,13 +3623,101 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
 - (void)updateStatusIconListening:(BOOL)listening {
     NSStatusBarButton *btn = _statusItem.button;
     if (!btn) return;
-    NSString *sym = listening ? @"waveform.circle.fill" : @"waveform";
-    NSImage *img = SrutiSymbolImage(sym, 14.0, listening ? NSFontWeightSemibold : NSFontWeightMedium);
+    BOOL wakeOn = SrutiConfig.shared.wakeWordEnabled;
+    NSString *sym = listening ? @"waveform.circle.fill" : (wakeOn ? @"waveform.badge.mic" : @"waveform");
+    NSImage *img = SrutiSymbolImage(sym, 14.0, listening ? NSFontWeightSemibold : NSFontWeightMedium)
+                ?: SrutiSymbolImage(@"waveform", 14.0, NSFontWeightMedium);
     img.template = !listening;
     btn.image = img;
     btn.title = listening ? @" 聆聽中" : @" Śruti";
-    btn.toolTip = @"Śruti · 本機離線語音副駕 (⌥Space)";
+    btn.toolTip = wakeOn
+        ? [NSString stringWithFormat:@"Śruti · 待命喚醒中（直接說「%@」）", SrutiConfig.shared.wakeWordPhrase]
+        : @"Śruti · 本機離線語音副駕 (⌥Space)";
     btn.contentTintColor = listening ? NSColor.systemRedColor : nil;
+}
+
+- (void)syncWakeWordState {
+    [_wakeResumeTimer invalidate];
+    _wakeResumeTimer = nil;
+
+    SrutiConfig *cfg = SrutiConfig.shared;
+    if (!cfg.wakeWordEnabled) {
+        [_wakeWord stop];
+        [self updateStatusIconListening:_speech.isListening];
+        return;
+    }
+
+    if (_speech.isListening || _speech.isRecordingSample || _isSpeaking || _isHandlingWakeGreeting || _isProcessingLLM) {
+        [_wakeWord stop];
+        return;
+    }
+
+    __weak typeof(self) ws = self;
+    _wakeResumeTimer = [NSTimer scheduledTimerWithTimeInterval:0.65 repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        __strong typeof(ws) s = ws;
+        if (!s || !SrutiConfig.shared.wakeWordEnabled) return;
+        if (s->_speech.isListening || s->_speech.isRecordingSample || s->_isSpeaking || s->_isHandlingWakeGreeting || s->_isProcessingLLM) return;
+        s->_wakeWord.wakePhrase = SrutiConfig.shared.wakeWordPhrase;
+        s->_wakeWord.localeIdentifier = SrutiConfig.shared.localeIdentifier;
+        [s->_wakeWord start];
+        [s updateStatusIconListening:NO];
+    }];
+}
+
+- (void)ensureWakeWordPermissionsAndStart:(BOOL)showAlertOnDeny {
+    __weak typeof(self) ws = self;
+    [_speech requestPermissions:^(BOOL granted, NSString *errMsg) {
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        if (!granted) {
+            SrutiConfig.shared.wakeWordEnabled = NO;
+            [s rebuildMenu];
+            [s updateStatusIconListening:NO];
+            if (showAlertOnDeny) {
+                [s showAlert:@"開啟「Hi Śruti」語音喚醒需要權限" message:(errMsg ?: @"請在系統設定開啟麥克風與語音辨識權限。")];
+            }
+            return;
+        }
+        [s updateStatusIconListening:NO];
+        [s rebuildMenu];
+        [s->_hud setStatus:[NSString stringWithFormat:@"待命喚醒中 · 直接說「%@」", SrutiConfig.shared.wakeWordPhrase]
+                     color:NSColor.controlAccentColor listening:NO];
+        [s syncWakeWordState];
+    }];
+}
+
+- (void)handleWakeWordTriggeredWithTrailing:(NSString *)trailingCommand {
+    SrutiAppContext *ctx = [SrutiAppContext captureFrontmostExcludingSelf];
+    if (ctx) _capturedAppContext = ctx;
+
+    [_hud presentAnimated];
+    if (_capturedAppContext) [_hud setContextBadge:_capturedAppContext.displayLabel];
+    [[NSSound soundNamed:@"Glass"] play];
+
+    NSString *cmd = [trailingCommand stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (cmd.length >= 2) {
+        [_hud setTranscript:[NSString stringWithFormat:@"「%@」", cmd]];
+        [self handleUtterance:cmd mode:SrutiConfig.shared.mode];
+        return;
+    }
+
+    _isHandlingWakeGreeting = YES;
+    [_hud setTranscript:[NSString stringWithFormat:@"「%@」", SrutiConfig.shared.wakeWordPhrase]];
+    [_hud setStatus:@"我在，請問要做什麼？" color:NSColor.controlAccentColor listening:NO];
+
+    __weak typeof(self) ws = self;
+    if (SrutiConfig.shared.wakeGreetingEnabled) {
+        [_speaker playWakeGreetingWithCompletion:^{
+            __strong typeof(ws) s = ws;
+            if (!s) return;
+            s->_isHandlingWakeGreeting = NO;
+            [s toggleListeningWithOverride:@(SrutiModeAssistant)];
+        }];
+    } else {
+        _isHandlingWakeGreeting = NO;
+        [self toggleListeningWithOverride:@(SrutiModeAssistant)];
+    }
 }
 
 - (NSMenuItem *)makeSectionHeader:(NSString *)title {
@@ -3194,6 +3793,57 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     hudItem.target = self;
     [self applySymbol:@"macwindow" tint:nil toMenuItem:hudItem];
     [menu addItem:hudItem];
+
+    // Hands-Free Wake Word ("Hi Śruti") Submenu
+    NSMenu *wakeMenu = [[NSMenu alloc] init];
+    NSMenuItem *wakeToggle = [[NSMenuItem alloc] initWithTitle:(cfg.wakeWordEnabled ? @"已開啟免鍵盤語音喚醒" : @"開啟免鍵盤語音喚醒")
+                                                        action:@selector(menuToggleWakeWord) keyEquivalent:@""];
+    wakeToggle.target = self;
+    wakeToggle.state = cfg.wakeWordEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:(cfg.wakeWordEnabled ? @"checkmark.circle.fill" : @"mic.badge.plus")
+                 tint:(cfg.wakeWordEnabled ? NSColor.controlAccentColor : nil)
+           toMenuItem:wakeToggle];
+    [wakeMenu addItem:wakeToggle];
+
+    NSMenuItem *greetToggle = [[NSMenuItem alloc] initWithTitle:@"喚醒後語音詢問「我在，請問要做什麼？」"
+                                                         action:@selector(menuToggleWakeGreeting) keyEquivalent:@""];
+    greetToggle.target = self;
+    greetToggle.state = cfg.wakeGreetingEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:@"bubble.left.and.text.bubble.right" tint:nil toMenuItem:greetToggle];
+    [wakeMenu addItem:greetToggle];
+
+    [wakeMenu addItem:[NSMenuItem separatorItem]];
+    [wakeMenu addItem:[self makeSectionHeader:@"喚醒詞設定"]];
+    for (NSString *preset in @[@"Hi Śruti", @"Hey Śruti", @"嗨 Śruti"]) {
+        NSMenuItem *pItem = [[NSMenuItem alloc] initWithTitle:preset action:@selector(menuSelectWakePhrase:) keyEquivalent:@""];
+        pItem.target = self;
+        pItem.representedObject = preset;
+        pItem.state = [cfg.wakeWordPhrase.lowercaseString isEqualToString:preset.lowercaseString] ? NSControlStateValueOn : NSControlStateValueOff;
+        [wakeMenu addItem:pItem];
+    }
+    NSMenuItem *customWake = [[NSMenuItem alloc] initWithTitle:@"自訂喚醒詞…" action:@selector(menuCustomizeWakePhrase) keyEquivalent:@""];
+    customWake.target = self;
+    [self applySymbol:@"pencil" tint:nil toMenuItem:customWake];
+    [wakeMenu addItem:customWake];
+
+    [wakeMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *testGreet = [[NSMenuItem alloc] initWithTitle:@"試聽喚醒回應語音" action:@selector(menuTestWakeGreeting) keyEquivalent:@""];
+    testGreet.target = self;
+    [self applySymbol:@"play.circle" tint:nil toMenuItem:testGreet];
+    [wakeMenu addItem:testGreet];
+
+    NSMenuItem *wakeTip = [[NSMenuItem alloc] initWithTitle:@"提示：待命喚醒會常駐麥克風（聽音樂時可隨時關閉）" action:nil keyEquivalent:@""];
+    wakeTip.enabled = NO;
+    [wakeMenu addItem:wakeTip];
+
+    NSString *wakeParentTitle = cfg.wakeWordEnabled
+        ? [NSString stringWithFormat:@"語音喚醒：開啟（%@）", cfg.wakeWordPhrase]
+        : [NSString stringWithFormat:@"語音喚醒：關閉（%@）", cfg.wakeWordPhrase];
+    NSMenuItem *wakeParent = [[NSMenuItem alloc] initWithTitle:wakeParentTitle action:nil keyEquivalent:@""];
+    [self applySymbol:@"waveform.badge.mic" tint:(cfg.wakeWordEnabled ? NSColor.controlAccentColor : nil) toMenuItem:wakeParent];
+    wakeParent.submenu = wakeMenu;
+    [menu addItem:wakeParent];
+
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Mode submenu
@@ -3396,6 +4046,15 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         else if (hkId == 4) [s triggerSpeakToEdit];
     };
 
+    _wakeWord.onWakeDetected = ^(NSString *trailingCommand) {
+        __strong typeof(ws) s = ws;
+        if (s) [s handleWakeWordTriggeredWithTrailing:trailingCommand];
+    };
+    _wakeWord.onError = ^(NSString *msg) {
+        __strong typeof(ws) s = ws;
+        if (s && msg.length > 0) [s->_hud setStatus:msg color:NSColor.systemOrangeColor listening:NO];
+    };
+
     _speech.onAudioLevel = ^(float level) {
         __strong typeof(ws) s = ws;
         if (s) [s->_hud setAudioLevel:level active:s->_speech.isListening];
@@ -3410,7 +4069,11 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         [s updateStatusIconListening:NO];
         [s rebuildMenu];
         if (text.length == 0) {
-            [s->_hud setStatus:@"沒聽到聲音 · 按 ⌥Space 再試一次" color:NSColor.systemYellowColor listening:NO];
+            NSString *retryHint = SrutiConfig.shared.wakeWordEnabled
+                ? [NSString stringWithFormat:@"沒聽到聲音 · 說「%@」或按 ⌥Space 再試", SrutiConfig.shared.wakeWordPhrase]
+                : @"沒聽到聲音 · 按 ⌥Space 再試一次";
+            [s->_hud setStatus:retryHint color:NSColor.systemYellowColor listening:NO];
+            [s syncWakeWordState];
             return;
         }
         [s->_hud setTranscript:[NSString stringWithFormat:@"「%@」", text]];
@@ -3425,11 +4088,15 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         [s rebuildMenu];
         [s->_hud setStatus:msg color:NSColor.systemRedColor listening:NO];
         [s->_hud presentAnimated];
+        [s syncWakeWordState];
     };
 
     _speaker.onStateChange = ^(BOOL speaking) {
         __strong typeof(ws) s = ws;
-        if (s) [s->_hud setSpeaking:speaking];
+        if (!s) return;
+        s->_isSpeaking = speaking;
+        [s->_hud setSpeaking:speaking];
+        [s syncWakeWordState];
     };
     _speaker.onNotice = ^(NSString *notice) {
         __strong typeof(ws) s = ws;
@@ -3482,11 +4149,14 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     _hud.onClose = ^{
         __strong typeof(ws) s = ws;
         if (!s) return;
+        s->_isHandlingWakeGreeting = NO;
+        s->_isProcessingLLM = NO;
         [s->_speech cancel];
         [s->_speaker stop];
         [s updateStatusIconListening:NO];
         [s->_hud dismissAnimated];
         [s rebuildMenu];
+        [s syncWakeWordState];
     };
 }
 
@@ -3545,6 +4215,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
 }
 
 - (void)toggleListeningWithOverride:(NSNumber *)overrideMode {
+    [_wakeWord stop];
     [_speaker stop];
     if (_speech.isListening) {
         [_speech stopAndFinish];
@@ -3667,6 +4338,17 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         return;
     }
 
+    // 0. Voice toggle to disable hands-free wake word
+    if ([self string:lower containsAny:@[@"關閉喚醒", @"关闭唤醒", @"關閉語音喚醒", @"关闭语音唤醒", @"暫停喚醒", @"暂停唤醒", @"turn off wake word"]]) {
+        SrutiConfig.shared.wakeWordEnabled = NO;
+        [self syncWakeWordState];
+        [self rebuildMenu];
+        [_hud setResponse:@"已關閉免鍵盤語音喚醒。需要時可在選單列重新開啟，或按 ⌥Space 呼叫我。"];
+        [_hud setStatus:@"語音喚醒已關閉" color:NSColor.systemGreenColor listening:NO];
+        if (SrutiConfig.shared.speakReplies) [_speaker speak:@"好的，已關閉語音喚醒。"];
+        return;
+    }
+
     // 1. Open App by Voice
     if ([self string:lower containsAny:@[@"打開", @"開啟", @"打开", @"开启", @"open "]]) {
         NSString *opened = [self tryOpenMentionedApp:lower];
@@ -3784,6 +4466,8 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
                     historyMode:(NSString *)historyMode {
     [_hud setStatus:status color:NSColor.systemOrangeColor listening:NO];
     [_hud setResponse:@""];
+    _isProcessingLLM = YES;
+    [_wakeWord stop];
     NSMutableDictionary *userMsg = [@{@"role": @"user", @"content": user} mutableCopy];
     if (images.count > 0) userMsg[@"images"] = images;
     NSArray *msgs = @[@{@"role": @"system", @"content": system}, userMsg];
@@ -3801,9 +4485,11 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         onComplete:^(NSString *full, NSError *err) {
             __strong typeof(ws) s = ws;
             if (!s) return;
+            s->_isProcessingLLM = NO;
             if (err) {
                 if (speakLive) [s->_speaker stop];
                 [s->_hud setStatus:[NSString stringWithFormat:@"失敗：%@", err.localizedDescription] color:NSColor.systemRedColor listening:NO];
+                [s syncWakeWordState];
                 return;
             }
             NSString *cleaned = [[SrutiPersonalStore shared] applyReplacementsToText:full];
@@ -3820,12 +4506,15 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
                 [s deliverFinalText:cleaned autoPaste:autoPaste alwaysCopy:alwaysCopy];
             }
             if (speakLive) [s->_speaker endUtterance];
+            [s syncWakeWordState];
         }];
 }
 
 - (void)runMultiTurnChat:(NSString *)userText {
     [_hud setStatus:@"Gemma 4 正在回覆…" color:NSColor.systemOrangeColor listening:NO];
     [_hud setResponse:@""];
+    _isProcessingLLM = YES;
+    [_wakeWord stop];
     if (_history.count == 0) {
         [_history addObject:@{@"role": @"system", @"content": [self systemPrompt]}];
     }
@@ -3851,17 +4540,23 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
         onComplete:^(NSString *full, NSError *err) {
             __strong typeof(ws) s = ws;
             if (!s) return;
+            s->_isProcessingLLM = NO;
             if (err) {
                 if (speakLive) [s->_speaker stop];
                 [s->_hud setStatus:[NSString stringWithFormat:@"連線失敗：%@", err.localizedDescription] color:NSColor.systemRedColor listening:NO];
+                [s syncWakeWordState];
                 return;
             }
             [s->_history addObject:@{@"role": @"assistant", @"content": full}];
             [[SrutiPersonalStore shared] recordHistoryText:full mode:@"對話" app:s->_capturedAppContext.appName];
             [s rebuildMenu];
             [s copyToPasteboard:full];
-            [s->_hud setStatus:@"完成 · 已複製 · 按 ⌥Space 繼續對話" color:NSColor.systemGreenColor listening:NO];
+            NSString *doneHint = SrutiConfig.shared.wakeWordEnabled
+                ? [NSString stringWithFormat:@"完成 · 已複製 · 說「%@」或按 ⌥Space 繼續", SrutiConfig.shared.wakeWordPhrase]
+                : @"完成 · 已複製 · 按 ⌥Space 繼續對話";
+            [s->_hud setStatus:doneHint color:NSColor.systemGreenColor listening:NO];
             if (speakLive) [s->_speaker endUtterance];
+            [s syncWakeWordState];
         }];
 }
 
@@ -4010,7 +4705,78 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     if ([sender.representedObject isKindOfClass:[NSString class]]) {
         SrutiConfig.shared.localeIdentifier = sender.representedObject;
         [self rebuildMenu];
+        if (SrutiConfig.shared.wakeWordEnabled) {
+            [_speaker prewarmWakeGreeting];
+            [_wakeWord stop];
+            [self syncWakeWordState];
+        }
     }
+}
+
+- (void)menuToggleWakeWord {
+    BOOL next = !SrutiConfig.shared.wakeWordEnabled;
+    SrutiConfig.shared.wakeWordEnabled = next;
+    if (next) {
+        [_speaker prewarmWakeGreeting];
+        [self ensureWakeWordPermissionsAndStart:YES];
+    } else {
+        [self syncWakeWordState];
+        [self rebuildMenu];
+        [_hud setStatus:@"已關閉免鍵盤語音喚醒 · 可按 ⌥Space 呼叫" color:NSColor.systemGreenColor listening:NO];
+    }
+}
+
+- (void)menuToggleWakeGreeting {
+    SrutiConfig.shared.wakeGreetingEnabled = !SrutiConfig.shared.wakeGreetingEnabled;
+    if (SrutiConfig.shared.wakeGreetingEnabled) [_speaker prewarmWakeGreeting];
+    [self rebuildMenu];
+}
+
+- (void)menuSelectWakePhrase:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        SrutiConfig.shared.wakeWordPhrase = sender.representedObject;
+        [self rebuildMenu];
+        [self updateStatusIconListening:_speech.isListening];
+        if (SrutiConfig.shared.wakeWordEnabled) {
+            [_wakeWord stop];
+            [self syncWakeWordState];
+        }
+        [_hud setStatus:[NSString stringWithFormat:@"喚醒詞已更新為「%@」", SrutiConfig.shared.wakeWordPhrase]
+                  color:NSColor.controlAccentColor listening:NO];
+    }
+}
+
+- (void)menuCustomizeWakePhrase {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"自訂語音喚醒詞";
+    alert.informativeText = @"輸入你喜歡的啟動詞（例如 Hi Śruti、Hey Śruti、嗨小夏）：";
+    [alert addButtonWithTitle:@"儲存"];
+    [alert addButtonWithTitle:@"取消"];
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    input.stringValue = SrutiConfig.shared.wakeWordPhrase;
+    alert.accessoryView = input;
+    [alert.window setInitialFirstResponder:input];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSString *val = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (val.length >= 2) {
+            SrutiConfig.shared.wakeWordPhrase = val;
+            [self rebuildMenu];
+            [self updateStatusIconListening:_speech.isListening];
+            if (SrutiConfig.shared.wakeWordEnabled) {
+                [_wakeWord stop];
+                [self syncWakeWordState];
+            }
+        }
+    }
+}
+
+- (void)menuTestWakeGreeting {
+    [_wakeWord stop];
+    [_speech cancel];
+    [_speaker playWakeGreetingWithCompletion:^{
+        [self syncWakeWordState];
+    }];
 }
 - (void)menuSelectSilence:(NSMenuItem *)sender {
     if ([sender.representedObject isKindOfClass:[NSNumber class]]) {
@@ -4081,6 +4847,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     [self rebuildMenu];
 }
 - (void)menuRecordVoiceSample {
+    [_wakeWord stop];
     [_speaker stop];
     [_hud presentAnimated];
     [_hud setContextBadge:@"音色採樣"];
@@ -4181,6 +4948,7 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     [self rebuildMenu];
 }
 - (void)menuQuit {
+    [_wakeWord stop];
     [NSApp terminate:nil];
 }
 @end
