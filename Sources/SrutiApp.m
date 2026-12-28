@@ -3102,14 +3102,21 @@ static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView *
     }
 }
 
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender; (void)flag;
+    [_hud presentAnimated];
+    [self rebuildMenu];
+    return YES;
+}
+
 - (void)updateStatusIconListening:(BOOL)listening {
     NSStatusBarButton *btn = _statusItem.button;
     if (!btn) return;
     NSString *sym = listening ? @"waveform.circle.fill" : @"waveform";
-    NSImage *img = SrutiSymbolImage(sym, 14.5, listening ? NSFontWeightSemibold : NSFontWeightMedium);
+    NSImage *img = SrutiSymbolImage(sym, 14.0, listening ? NSFontWeightSemibold : NSFontWeightMedium);
     img.template = !listening;
     btn.image = img;
-    btn.title = listening ? @" 聆聽中" : @"";
+    btn.title = listening ? @" 聆聽中" : @" Śruti";
     btn.toolTip = @"Śruti · 本機離線語音副駕 (⌥Space)";
     btn.contentTintColor = listening ? NSColor.systemRedColor : nil;
 }
