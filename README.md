@@ -22,8 +22,8 @@
   - **Trilingual Neural Female Voices (Zero Idle RAM)**:
     - Automatically switches by reply language via lightweight `edge-tts` (~22 MB venv, **0 MB idle RAM**, zero background daemon, pipelined prefetch playback, automatic offline fallback):
       - **Chinese**: **Xiaoxiao (`zh-CN-XiaoxiaoNeural`)**
-      - **British English**: **Sonia (`en-GB-SoniaNeural`)** / **Libby** / **Hollie**
-      - **German**: **Seraphina (`de-DE-SeraphinaMultilingualNeural`)** / **Katja** / **Amala**
+      - **British English**: **Sonia (`en-GB-SoniaNeural`)**
+      - **German**: **Seraphina (`de-DE-SeraphinaMultilingualNeural`)**
   - **Smart Voice Intent Router**: understands natural voice commands (clipboard translation/polishing/BibTeX, clipboard screenshot vision OCR/LaTeX, saving voice notes to Obsidian `Inbox/`, launching local apps) as well as multi-turn local chat.
 - **Zero-Dependency CLI Toolkit (`cli/sruti`, symlinked as `sruti` & `gemma`)**
   - `sruti "question"` / `sruti chat` — offline Q&A & multi-turn chat (with `/img <path>` vision support)

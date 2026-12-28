@@ -2049,20 +2049,10 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     btn.contentTintColor = listening ? NSColor.systemRedColor : nil;
 }
 
-- (NSString *)shortEdgeVoiceName:(NSString *)fullId {
-    if ([fullId containsString:@"Sonia"]) return @"Sonia";
-    if ([fullId containsString:@"Libby"]) return @"Libby";
-    if ([fullId containsString:@"Hollie"]) return @"Hollie";
-    if ([fullId containsString:@"Seraphina"]) return @"Seraphina";
-    if ([fullId containsString:@"Katja"]) return @"Katja";
-    if ([fullId containsString:@"Amala"]) return @"Amala";
-    return fullId;
-}
-
 - (NSString *)currentVoiceLabel {
     SrutiConfig *cfg = SrutiConfig.shared;
     if (cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0) {
-        return [NSString stringWithFormat:@"曉曉 · %@ · %@", [self shortEdgeVoiceName:cfg.edgeVoiceEn], [self shortEdgeVoiceName:cfg.edgeVoiceDe]];
+        return @"曉曉 · Sonia · Seraphina";
     }
     return @"離線系統語音";
 }
@@ -2163,57 +2153,33 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    // Voice Timbre submenu (Clean trilingual neural female voices: Xiaoxiao ZH + British EN + German)
+    // Voice Timbre submenu (Minimal 3-voice auto-switching: Xiaoxiao ZH + Sonia UK + Seraphina DE)
     NSMenu *voiceMenu = [[NSMenu alloc] init];
 
-    NSMenuItem *zhHdr = [[NSMenuItem alloc] initWithTitle:@"中文（固定 · 點擊試聽）" action:nil keyEquivalent:@""];
-    zhHdr.enabled = NO;
-    [voiceMenu addItem:zhHdr];
+    NSMenuItem *triHdr = [[NSMenuItem alloc] initWithTitle:@"三語自動切換（點擊試聽）" action:nil keyEquivalent:@""];
+    triHdr.enabled = NO;
+    [voiceMenu addItem:triHdr];
 
-    NSMenuItem *xiaoxiaoItem = [[NSMenuItem alloc] initWithTitle:@"曉曉 · 清晰明快女聲 (zh-CN)"
-                                                          action:@selector(menuSelectEdgeVoice:) keyEquivalent:@""];
-    xiaoxiaoItem.target = self;
-    xiaoxiaoItem.representedObject = @"zh-CN-XiaoxiaoNeural";
-    xiaoxiaoItem.state = NSControlStateValueOn;
-    [voiceMenu addItem:xiaoxiaoItem];
+    NSMenuItem *zhItem = [[NSMenuItem alloc] initWithTitle:@"中文：曉曉（清晰明快女聲）"
+                                                    action:@selector(menuSelectEdgeVoice:) keyEquivalent:@""];
+    zhItem.target = self;
+    zhItem.representedObject = @"zh-CN-XiaoxiaoNeural";
+    zhItem.state = NSControlStateValueOn;
+    [voiceMenu addItem:zhItem];
 
-    [voiceMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *enItem = [[NSMenuItem alloc] initWithTitle:@"英式英文：Sonia（標準英音女聲）"
+                                                    action:@selector(menuSelectEdgeEnVoice:) keyEquivalent:@""];
+    enItem.target = self;
+    enItem.representedObject = @"en-GB-SoniaNeural";
+    enItem.state = NSControlStateValueOn;
+    [voiceMenu addItem:enItem];
 
-    NSMenuItem *enHdr = [[NSMenuItem alloc] initWithTitle:@"英式英文（自動切換 · 點擊選用並試聽）" action:nil keyEquivalent:@""];
-    enHdr.enabled = NO;
-    [voiceMenu addItem:enHdr];
-
-    NSArray<NSArray<NSString *> *> *enVoices = @[
-        @[@"en-GB-SoniaNeural",  @"Sonia · 標準英音清晰女聲（推薦）"],
-        @[@"en-GB-LibbyNeural",  @"Libby · 年輕輕快英音女聲"],
-        @[@"en-GB-HollieNeural", @"Hollie · 柔和現代英音女聲"]
-    ];
-    for (NSArray<NSString *> *pair in enVoices) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:pair[1] action:@selector(menuSelectEdgeEnVoice:) keyEquivalent:@""];
-        it.target = self;
-        it.representedObject = pair[0];
-        it.state = [cfg.edgeVoiceEn isEqualToString:pair[0]] ? NSControlStateValueOn : NSControlStateValueOff;
-        [voiceMenu addItem:it];
-    }
-
-    [voiceMenu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *deHdr = [[NSMenuItem alloc] initWithTitle:@"德語（自動切換 · 點擊選用並試聽）" action:nil keyEquivalent:@""];
-    deHdr.enabled = NO;
-    [voiceMenu addItem:deHdr];
-
-    NSArray<NSArray<NSString *> *> *deVoices = @[
-        @[@"de-DE-SeraphinaMultilingualNeural", @"Seraphina · 新一代多語自然女聲（推薦）"],
-        @[@"de-DE-KatjaNeural",                 @"Katja · 播音級清晰明快女聲"],
-        @[@"de-DE-AmalaNeural",                 @"Amala · 輕快自然日常女聲"]
-    ];
-    for (NSArray<NSString *> *pair in deVoices) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:pair[1] action:@selector(menuSelectEdgeDeVoice:) keyEquivalent:@""];
-        it.target = self;
-        it.representedObject = pair[0];
-        it.state = [cfg.edgeVoiceDe isEqualToString:pair[0]] ? NSControlStateValueOn : NSControlStateValueOff;
-        [voiceMenu addItem:it];
-    }
+    NSMenuItem *deItem = [[NSMenuItem alloc] initWithTitle:@"德語：Seraphina（多語自然女聲）"
+                                                    action:@selector(menuSelectEdgeDeVoice:) keyEquivalent:@""];
+    deItem.target = self;
+    deItem.representedObject = @"de-DE-SeraphinaMultilingualNeural";
+    deItem.state = NSControlStateValueOn;
+    [voiceMenu addItem:deItem];
 
     [voiceMenu addItem:[NSMenuItem separatorItem]];
 
