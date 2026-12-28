@@ -35,7 +35,6 @@ cat > "$PLIST" <<EOF
         <string>${ROOT_DIR}/scripts/voice_server.py</string>
         <string>--mode</string><string>clone</string>
         <string>--model</string><string>${MODEL}</string>
-        <string>--preload</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>

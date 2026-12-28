@@ -26,6 +26,7 @@ import io
 import json
 import os
 import threading
+import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,6 +74,8 @@ class VoiceEngine:
         self.default_voice = default_voice
         self._lock = threading.Lock()
         self._model = None
+        self._last_used = 0.0
+        self.idle_unload_secs = 300.0
 
     @property
     def label(self) -> str:
@@ -80,6 +83,36 @@ class VoiceEngine:
         if self.mode == "preset":
             return f"{short} · {self.default_voice}"
         return f"{short} · Clone"
+
+    def unload_if_idle(self) -> None:
+        """Free the model's ~2 GB of memory after a period without requests."""
+        if self.idle_unload_secs <= 0 or self._model is None:
+            return
+        if time.time() - self._last_used < self.idle_unload_secs:
+            return
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._model is None or time.time() - self._last_used < self.idle_unload_secs:
+                return
+            self._model = None
+            import gc
+
+            gc.collect()
+            try:
+                import mlx.core as mx
+
+                mx.clear_cache()
+            except Exception:
+                pass
+            print("[Śruti Voice] Idle: model unloaded to free memory.", flush=True)
+        finally:
+            self._lock.release()
+
+    def idle_watchdog(self) -> None:
+        while True:
+            time.sleep(30)
+            self.unload_if_idle()
 
     def load(self) -> None:
         if self._model is not None:
@@ -159,6 +192,7 @@ class VoiceEngine:
         import numpy as np
 
         with self._lock:
+            self._last_used = time.time()
             self.load()
             assert self._model is not None
             kwargs = self._build_kwargs(text, ref_audio, ref_text, voice, lang, speed)
@@ -178,6 +212,7 @@ class VoiceEngine:
         speed: float = 1.0,
     ) -> bytes:
         with self._lock:
+            self._last_used = time.time()
             self.load()
             assert self._model is not None
             kwargs = self._build_kwargs(text, ref_audio, ref_text, voice, lang, speed)
@@ -301,10 +336,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("SRUTI_VOICE_PORT", "11435")))
     parser.add_argument("--preload", action="store_true", help="啟動時立即預載模型到記憶體")
+    parser.add_argument("--idle-unload", type=float, default=300.0, help="閒置幾秒後卸載模型釋放記憶體（0 = 永不卸載）")
     args = parser.parse_args()
 
     model_id = args.model.strip() or (DEFAULT_CLONE_MODEL if args.mode == "clone" else DEFAULT_PRESET_MODEL)
     engine = VoiceEngine(mode=args.mode, model_id=model_id, default_voice=args.voice)
+    engine.idle_unload_secs = float(args.idle_unload)
+    threading.Thread(target=engine.idle_watchdog, daemon=True).start()
     if args.preload:
         threading.Thread(target=engine.warmup, daemon=True).start()
 

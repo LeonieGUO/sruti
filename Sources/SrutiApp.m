@@ -881,7 +881,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         @"messages": messages,
         @"stream": @YES,
         @"think": @(think),
-        @"keep_alive": @(-1), // keep Gemma 4 resident: avoids ~7 s cold reloads
+        @"keep_alive": @"5m", // free Gemma 4 memory after 5 idle minutes
         @"options": @{ @"temperature": @0.25 }
     };
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:180.0];
@@ -2688,7 +2688,6 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         if (ok && models.count > 0 && ![models containsObject:SrutiConfig.shared.modelName]) {
             SrutiConfig.shared.modelName = models[0];
         }
-        if (ok) [s preloadOllamaModel];
         [s rebuildMenu];
     }];
     [_speaker checkLocalVoiceServerHealth:^(BOOL ok, NSString *engineName) {
@@ -2698,16 +2697,6 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         s->_voiceServerEngine = engineName;
         [s rebuildMenu];
     }];
-}
-
-- (void)preloadOllamaModel {
-    // An empty /api/generate request loads the model into memory and keeps it resident
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/api/generate", SrutiConfig.shared.ollamaBaseURL]];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:120.0];
-    req.HTTPMethod = @"POST";
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"model": SrutiConfig.shared.modelName, @"keep_alive": @(-1)} options:0 error:nil];
-    [[NSURLSession.sharedSession dataTaskWithRequest:req] resume];
 }
 
 - (void)showAlert:(NSString *)title message:(NSString *)msg {
