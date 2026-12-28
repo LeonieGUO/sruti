@@ -544,7 +544,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     SFSpeechRecognitionTask *_task;
     SFSpeechRecognizer *_recognizer;
     NSTimer *_silenceTimer;
+    NSTimer *_noSpeechTimer;
     NSString *_lastTranscript;
+    float _peakAudioLevel;
     BOOL _hasReceivedSpeech;
     BOOL _isListening;
 
@@ -556,7 +558,6 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _audioEngine = [[AVAudioEngine alloc] init];
         _lastTranscript = @"";
     }
     return self;
@@ -587,6 +588,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [self stopInternalEmitFinal:NO];
     _lastTranscript = @"";
     _hasReceivedSpeech = NO;
+    _peakAudioLevel = 0.0f;
 
     NSLocale *locale = [NSLocale localeWithLocaleIdentifier:localeId];
     _recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
@@ -607,11 +609,17 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         _request.requiresOnDeviceRecognition = YES;
     }
 
+    // Create a fresh AVAudioEngine per session so Bluetooth/USB input format changes are always respected
+    _audioEngine = [[AVAudioEngine alloc] init];
     AVAudioInputNode *inputNode = _audioEngine.inputNode;
-    AVAudioFormat *format = [inputNode outputFormatForBus:0];
+    AVAudioFormat *format = [inputNode inputFormatForBus:0];
+    if (!format || format.sampleRate <= 0 || format.channelCount == 0) {
+        format = [inputNode outputFormatForBus:0];
+    }
+    AVAudioFormat *tapFormat = (format && format.sampleRate > 0 && format.channelCount > 0) ? format : nil;
     [inputNode removeTapOnBus:0];
     __weak typeof(self) weakSelf = self;
-    [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+    [inputNode installTapOnBus:0 bufferSize:1024 format:tapFormat block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         (void)when;
         __strong typeof(weakSelf) s = weakSelf;
         if (!s || !s->_request) return;
@@ -626,6 +634,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                 sumSq += v * v;
             }
             float rms = sqrtf(sumSq / (float)n);
+            if (rms > s->_peakAudioLevel) s->_peakAudioLevel = rms;
             float norm = fminf(1.0f, fmaxf(0.0f, rms * 11.0f));
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (s.onAudioLevel && s->_isListening) s.onAudioLevel(norm);
@@ -636,12 +645,26 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [_audioEngine prepare];
     NSError *err = nil;
     if (![_audioEngine startAndReturnError:&err]) {
+        [self stopInternalEmitFinal:NO];
         if (self.onError) self.onError([NSString stringWithFormat:@"無法啟動麥克風：%@", err.localizedDescription]);
         return;
     }
 
     _isListening = YES;
     [[NSSound soundNamed:@"Tink"] play];
+
+    // Safety watchdog: never stay stuck in "聆聽中" forever if mic is silent or Bluetooth hasn't connected
+    _noSpeechTimer = [NSTimer scheduledTimerWithTimeInterval:10.0 repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s->_isListening || s->_hasReceivedSpeech) return;
+        float peak = s->_peakAudioLevel;
+        [s stopInternalEmitFinal:NO];
+        NSString *msg = (peak < 0.008f)
+            ? @"麥克風沒有收到聲音（若使用 AirPods Max 請確認已戴上，或到系統設定切換輸入麥克風）"
+            : @"有收到聲音但未辨識到語句 · 請確認系統聽寫已開啟，或再按 ⌥Space 重試";
+        if (s.onError) s.onError(msg);
+    }];
 
     _task = [_recognizer recognitionTaskWithRequest:_request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
         __strong typeof(weakSelf) s = weakSelf;
@@ -653,6 +676,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
                 s->_lastTranscript = txt;
                 s->_hasReceivedSpeech = YES;
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    [s->_noSpeechTimer invalidate];
+                    s->_noSpeechTimer = nil;
                     if (s.onPartial) s.onPartial(txt);
                     if (silenceTimeout > 0.2) [s resetSilenceTimer:silenceTimeout];
                 });
@@ -662,13 +687,20 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             }
         }
         if (error) {
-            if (error.code == 216 || error.code == 1110) return;
+            if (error.code == 216) return; // Request intentionally cancelled
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!s->_isListening) return;
                 if (s->_hasReceivedSpeech) {
                     [s stopAndFinish];
                 } else {
+                    float peak = s->_peakAudioLevel;
                     [s stopInternalEmitFinal:NO];
-                    if (s.onError) s.onError([NSString stringWithFormat:@"語音辨識中斷：%@", error.localizedDescription]);
+                    NSString *msg = (error.code == 1110)
+                        ? (peak < 0.008f
+                           ? @"未收到麥克風聲音（若使用 AirPods Max 請確認已戴上，或檢查系統聲音輸入裝置）"
+                           : @"未偵測到清晰語音 · 請再按 ⌥Space 重試")
+                        : [NSString stringWithFormat:@"語音辨識中斷：%@", error.localizedDescription];
+                    if (s.onError) s.onError(msg);
                 }
             });
         }
@@ -703,13 +735,19 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)stopInternalEmitFinal:(BOOL)emit {
     [_silenceTimer invalidate];
     _silenceTimer = nil;
+    [_noSpeechTimer invalidate];
+    _noSpeechTimer = nil;
     NSString *captured = [_lastTranscript stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     BOOL wasListening = _isListening;
     _isListening = NO;
 
-    if (_audioEngine.isRunning) {
-        [_audioEngine stop];
+    if (_audioEngine) {
+        if (_audioEngine.isRunning) {
+            [_audioEngine stop];
+        }
         [_audioEngine.inputNode removeTapOnBus:0];
+        [_audioEngine reset];
+        _audioEngine = nil; // Release Bluetooth HFP mic profile immediately
     }
     [_request endAudio];
     _request = nil;
@@ -917,6 +955,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 + (NSArray<AVSpeechSynthesisVoice *> *)curatedVoices;
 + (BOOL)isPersonalVoice:(AVSpeechSynthesisVoice *)voice;
 + (NSString *)qualityBadgeForVoice:(AVSpeechSynthesisVoice *)voice;
++ (NSString *)testPhraseForCurrentVoice;
 - (void)checkLocalVoiceServerHealth:(void (^)(BOOL ok, NSString *engineName))completion;
 - (void)speak:(NSString *)text;
 - (void)stop;
@@ -949,6 +988,17 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     if (voice.quality == AVSpeechSynthesisVoiceQualityPremium) return @"高階神經";
     if (voice.quality == AVSpeechSynthesisVoiceQualityEnhanced) return @"增強音質";
     return @"";
+}
+
++ (NSString *)testPhraseForCurrentVoice {
+    if (!SrutiConfig.shared.useLocalVoiceClone && SrutiConfig.shared.voiceIdentifier.length > 0) {
+        AVSpeechSynthesisVoice *v = [AVSpeechSynthesisVoice voiceWithIdentifier:SrutiConfig.shared.voiceIdentifier];
+        if (v) {
+            if ([v.language hasPrefix:@"en"]) return @"Hello, this is your selected voice in Sruti, ready for offline assistance.";
+            if ([v.language hasPrefix:@"de"]) return @"Hallo, dies ist deine gewählte Stimme in Sruti.";
+        }
+    }
+    return @"你好，這是 Śruti 目前選用的語音音色。";
 }
 
 + (NSArray<AVSpeechSynthesisVoice *> *)curatedVoices {
@@ -1082,12 +1132,22 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (AVSpeechSynthesisVoice *)bestSystemVoiceForText:(NSString *)cleaned {
+    NSString *lang = [self detectLanguageCode:cleaned];
     NSString *savedId = SrutiConfig.shared.voiceIdentifier;
     if (savedId.length > 0) {
         AVSpeechSynthesisVoice *picked = [AVSpeechSynthesisVoice voiceWithIdentifier:savedId];
-        if (picked) return picked;
+        if (picked) {
+            BOOL textIsZh = [lang isEqualToString:@"zh"];
+            BOOL voiceIsZh = [picked.language hasPrefix:@"zh"];
+            // Avoid macOS Personal Voice staying silent when fed a mismatched script (e.g. Chinese text on en-US Personal Voice)
+            if (!textIsZh || voiceIsZh) {
+                return picked;
+            }
+            if (self.onNotice) {
+                self.onNotice([NSString stringWithFormat:@"提示：所選音色為 %@，中文回覆已改用系統中文朗讀", picked.language]);
+            }
+        }
     }
-    NSString *lang = [self detectLanguageCode:cleaned];
     NSArray<NSString *> *prefLangs = [lang isEqualToString:@"zh"]
         ? @[SrutiConfig.shared.localeIdentifier, @"zh-TW", @"zh-CN"]
         : @[SrutiConfig.shared.localeIdentifier, @"en-US", @"de-DE"];
@@ -1132,6 +1192,13 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+    (void)synthesizer; (void)utterance;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.onStateChange) self.onStateChange(NO);
+    });
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
     (void)synthesizer; (void)utterance;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.onStateChange) self.onStateChange(NO);
@@ -2425,10 +2492,12 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 - (void)menuSelectVoice:(NSMenuItem *)sender {
     if ([sender.representedObject isKindOfClass:[NSString class]]) {
+        [_speech cancel];
+        [self updateStatusIconListening:NO];
         SrutiConfig.shared.useLocalVoiceClone = NO;
         SrutiConfig.shared.voiceIdentifier = sender.representedObject;
         [self rebuildMenu];
-        [_speaker speak:@"你好，這是 Śruti 目前選用的語音音色。"];
+        [_speaker speak:[SrutiSpeaker testPhraseForCurrentVoice]];
     }
 }
 - (void)menuSelectRate:(NSMenuItem *)sender {
@@ -2483,7 +2552,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }];
 }
 - (void)menuTestVoice {
-    [_speaker speak:@"你好，我是 Śruti，很高興成為你的本機離線語音副駕。"];
+    [_speech cancel];
+    [self updateStatusIconListening:NO];
+    [_speaker speak:[SrutiSpeaker testPhraseForCurrentVoice]];
 }
 - (void)menuAuthorizePersonalVoice {
     if (@available(macOS 14.0, *)) {
