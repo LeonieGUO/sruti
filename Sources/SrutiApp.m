@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Speech/Speech.h>
 #import <math.h>
 
@@ -1025,10 +1026,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSMutableString *_textBuffer;
     NSMutableArray<NSString *> *_sentenceQueue;
     NSMutableSet<AVSpeechUtterance *> *_liveUtterances;
-    // Edge neural TTS (zero-daemon, zero idle RAM, pipelined MP3 prefetch)
-    NSMutableArray<NSData *> *_edgeAudioQueue;
-    NSTask *_edgeTask;
-    BOOL _edgeFetching;
+    // Edge neural TTS (zero-daemon, zero idle RAM, ordered parallel MP3 prefetch for ZH/EN/DE)
+    NSMutableArray<NSMutableDictionary *> *_edgeSlots;
+    NSMutableArray<NSTask *> *_edgeActiveTasks;
     BOOL _useEdge;
     NSUInteger _cloneRequestsStarted;
     BOOL _utteranceOpen;
@@ -1131,41 +1131,209 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-- (NSString *)detectLanguageCode:(NSString *)cleaned {
-    NSUInteger cjk = 0;
+- (BOOL)isCJKChar:(unichar)c {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF);
+}
+
+- (BOOL)isLatinLetter:(unichar)c {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0x00C0 && c <= 0x024F);
+}
+
+- (NSString *)classifyLatinSpan:(NSString *)span precedingContext:(NSString *)ctx {
     BOOL hasGermanUmlaut = NO;
-    for (NSUInteger i = 0; i < cleaned.length; i++) {
-        unichar c = [cleaned characterAtIndex:i];
-        if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+    for (NSUInteger i = 0; i < span.length; i++) {
+        unichar c = [span characterAtIndex:i];
         if (c == 0x00E4 || c == 0x00F6 || c == 0x00FC || c == 0x00DF || c == 0x00C4 || c == 0x00D6 || c == 0x00DC) {
             hasGermanUmlaut = YES;
+            break;
         }
     }
-    if (cjk >= 2 || (cleaned.length > 0 && cjk > cleaned.length / 6)) return @"zh";
     if (hasGermanUmlaut) return @"de";
+
+    // Check immediate preceding Chinese context cues (e.g. "德語說..." vs "英文叫...")
+    if (ctx.length > 0) {
+        NSString *tail = ctx.length > 18 ? [ctx substringFromIndex:ctx.length - 18] : ctx;
+        NSInteger lastDe = -1, lastEn = -1;
+        for (NSString *kw in @[@"德語", @"德文", @"德语", @"德國", @"德国", @"deutsch"]) {
+            NSRange r = [tail rangeOfString:kw options:NSBackwardsSearch | NSCaseInsensitiveSearch];
+            if (r.location != NSNotFound && (NSInteger)r.location > lastDe) lastDe = (NSInteger)r.location;
+        }
+        for (NSString *kw in @[@"英語", @"英文", @"英语", @"英式", @"英國", @"英国", @"english"]) {
+            NSRange r = [tail rangeOfString:kw options:NSBackwardsSearch | NSCaseInsensitiveSearch];
+            if (r.location != NSNotFound && (NSInteger)r.location > lastEn) lastEn = (NSInteger)r.location;
+        }
+        if (lastDe > lastEn) return @"de";
+        if (lastEn > lastDe) return @"en";
+    }
 
     NSSet<NSString *> *deWords = [NSSet setWithArray:@[
         @"der", @"die", @"das", @"und", @"ist", @"nicht", @"mit", @"auf", @"ein", @"eine",
-        @"ich", @"sie", @"wir", @"von", @"zu", @"den", @"dem", @"des", @"sich", @"auch",
-        @"als", @"bei", @"aus", @"nach", @"oder", @"aber", @"hallo", @"danke", @"bitte",
-        @"sind", @"wird", @"haben", @"kann", @"wie", @"was", @"dies", @"diese", @"meine"
+        @"einen", @"einem", @"einer", @"ich", @"du", @"er", @"sie", @"es", @"wir", @"ihr",
+        @"von", @"zu", @"zum", @"zur", @"den", @"dem", @"des", @"sich", @"auch", @"als",
+        @"bei", @"aus", @"nach", @"oder", @"aber", @"hallo", @"danke", @"bitte", @"guten",
+        @"morgen", @"abend", @"tag", @"sehr", @"gut", @"wunderbar", @"wirklich", @"heute",
+        @"hier", @"mein", @"meine", @"dein", @"deine", @"sind", @"wird", @"haben", @"kann",
+        @"wie", @"was", @"warum", @"weil", @"dass", @"noch", @"schon", @"immer", @"wieder",
+        @"dies", @"diese", @"dieser", @"welt", @"wort", @"sprache", @"buch", @"zeit", @"leben",
+        @"mensch", @"geist", @"sinn", @"kunst", @"geschichte", @"wissenschaft", @"philologie",
+        @"philosophie", @"literatur", @"grammatik", @"bedeutung", @"beispiel", @"idee", @"frage"
     ]];
-    NSArray<NSString *> *tokens = [[cleaned.lowercaseString componentsSeparatedByCharactersInSet:NSCharacterSet.letterCharacterSet.invertedSet] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
-    NSUInteger deHits = 0;
+    NSSet<NSString *> *enWords = [NSSet setWithArray:@[
+        @"the", @"and", @"is", @"are", @"was", @"were", @"not", @"with", @"for", @"this",
+        @"that", @"you", @"your", @"we", @"they", @"have", @"has", @"can", @"will", @"would",
+        @"what", @"how", @"why", @"hello", @"good", @"morning", @"thank", @"thanks", @"please",
+        @"very", @"here", @"today", @"from", @"about", @"into", @"their", @"there", @"which"
+    ]];
+
+    NSArray<NSString *> *tokens = [[span.lowercaseString componentsSeparatedByCharactersInSet:NSCharacterSet.letterCharacterSet.invertedSet]
+                                   filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
+    NSInteger deScore = 0, enScore = 0;
     for (NSString *tok in tokens) {
-        if ([deWords containsObject:tok]) deHits++;
+        if ([deWords containsObject:tok]) deScore += 2;
+        if ([enWords containsObject:tok]) enScore += 2;
+        if (tok.length >= 6 && ([tok hasSuffix:@"ung"] || [tok hasSuffix:@"ungen"] ||
+                                [tok hasSuffix:@"heit"] || [tok hasSuffix:@"heiten"] ||
+                                [tok hasSuffix:@"keit"] || [tok hasSuffix:@"keiten"] ||
+                                [tok hasSuffix:@"schaft"] || [tok hasSuffix:@"schaften"] ||
+                                [tok hasSuffix:@"ieren"] || [tok hasSuffix:@"lich"] ||
+                                [tok hasSuffix:@"isch"] || [tok hasSuffix:@"ische"])) {
+            deScore += 2;
+        } else if (tok.length >= 5 && [tok containsString:@"sch"]) {
+            deScore += 1;
+        }
     }
-    NSString *loc = SrutiConfig.shared.localeIdentifier;
-    if (deHits >= 2 || (deHits >= 1 && [loc hasPrefix:@"de"])) return @"de";
+    if (deScore > enScore && deScore >= 2) return @"de";
+    if (enScore > deScore) return @"en";
+    if (deScore > 0 && [SrutiConfig.shared.localeIdentifier hasPrefix:@"de"]) return @"de";
     return @"en";
 }
 
-- (NSString *)edgeVoiceForText:(NSString *)cleaned {
+- (NSString *)detectLanguageCode:(NSString *)cleaned {
+    NSUInteger cjk = 0;
+    for (NSUInteger i = 0; i < cleaned.length; i++) {
+        if ([self isCJKChar:[cleaned characterAtIndex:i]]) cjk++;
+    }
+    if (cjk >= 2 || (cleaned.length > 0 && cjk > cleaned.length / 6)) return @"zh";
+    return [self classifyLatinSpan:cleaned precedingContext:@""];
+}
+
+- (NSString *)edgeVoiceForLang:(NSString *)lang {
     SrutiConfig *cfg = SrutiConfig.shared;
-    NSString *lang = [self detectLanguageCode:cleaned];
     if ([lang isEqualToString:@"de"]) return cfg.edgeVoiceDe;
     if ([lang isEqualToString:@"en"]) return cfg.edgeVoiceEn;
     return cfg.edgeVoiceName.length > 0 ? cfg.edgeVoiceName : @"zh-CN-XiaoxiaoNeural";
+}
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)splitIntoLanguageSpans:(NSString *)text {
+    // 1. Tokenize into alternating CJK vs Latin chunks
+    NSMutableArray<NSMutableDictionary *> *raw = [NSMutableArray array];
+    NSUInteger n = text.length;
+    NSUInteger i = 0;
+    while (i < n) {
+        unichar c = [text characterAtIndex:i];
+        BOOL cjk = [self isCJKChar:c];
+        BOOL lat = [self isLatinLetter:c];
+        if (!cjk && !lat) {
+            // Attach punctuation/spaces/digits to the previous chunk (or start a neutral chunk)
+            NSUInteger j = i + 1;
+            while (j < n && ![self isCJKChar:[text characterAtIndex:j]] && ![self isLatinLetter:[text characterAtIndex:j]]) j++;
+            NSString *seg = [text substringWithRange:NSMakeRange(i, j - i)];
+            if (raw.count > 0) {
+                raw.lastObject[@"text"] = [raw.lastObject[@"text"] stringByAppendingString:seg];
+            } else {
+                [raw addObject:[@{@"kind": @"other", @"text": seg} mutableCopy]];
+            }
+            i = j;
+            continue;
+        }
+        NSString *kind = cjk ? @"zh" : @"lat";
+        NSUInteger j = i + 1;
+        while (j < n) {
+            unichar cj = [text characterAtIndex:j];
+            if (cjk) {
+                if ([self isLatinLetter:cj]) break;
+            } else {
+                if ([self isCJKChar:cj]) break;
+            }
+            j++;
+        }
+        NSString *seg = [text substringWithRange:NSMakeRange(i, j - i)];
+        if (raw.count == 1 && [raw[0][@"kind"] isEqualToString:@"other"]) {
+            raw[0][@"kind"] = kind;
+            raw[0][@"text"] = [raw[0][@"text"] stringByAppendingString:seg];
+        } else if (raw.count > 0 && [raw.lastObject[@"kind"] isEqualToString:kind]) {
+            raw.lastObject[@"text"] = [raw.lastObject[@"text"] stringByAppendingString:seg];
+        } else {
+            [raw addObject:[@{@"kind": kind, @"text": seg} mutableCopy]];
+        }
+        i = j;
+    }
+
+    // 2. Keep trivial short Latin fragments (<= 2 ASCII letters, no umlaut) attached to neighboring CJK
+    NSMutableArray<NSMutableDictionary *> *merged = [NSMutableArray array];
+    for (NSMutableDictionary *item in raw) {
+        NSString *kind = item[@"kind"];
+        NSString *seg = item[@"text"];
+        if ([kind isEqualToString:@"lat"]) {
+            NSUInteger latCount = 0;
+            BOOL hasUmlaut = NO;
+            for (NSUInteger k = 0; k < seg.length; k++) {
+                unichar ck = [seg characterAtIndex:k];
+                if ([self isLatinLetter:ck]) latCount++;
+                if (ck == 0x00E4 || ck == 0x00F6 || ck == 0x00FC || ck == 0x00DF || ck == 0x00C4 || ck == 0x00D6 || ck == 0x00DC) hasUmlaut = YES;
+            }
+            if (latCount <= 2 && !hasUmlaut && merged.count > 0 && [merged.lastObject[@"kind"] isEqualToString:@"zh"]) {
+                merged.lastObject[@"text"] = [merged.lastObject[@"text"] stringByAppendingString:seg];
+                continue;
+            }
+        }
+        if (merged.count > 0 && [merged.lastObject[@"kind"] isEqualToString:kind]) {
+            merged.lastObject[@"text"] = [merged.lastObject[@"text"] stringByAppendingString:seg];
+        } else {
+            [merged addObject:item];
+        }
+    }
+
+    // 3. Classify each Latin span as English (UK) or German (splitting comma clauses if EN+DE mix inside one Latin span)
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSString *prevZh = @"";
+    NSCharacterSet *trimSet = [NSCharacterSet characterSetWithCharactersInString:@" \t\n\r（）()「」『』《》\"'"];
+    for (NSMutableDictionary *item in merged) {
+        NSString *kind = item[@"kind"];
+        NSString *seg = [item[@"text"] stringByTrimmingCharactersInSet:trimSet];
+        if (seg.length == 0 || [seg rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet].location == NSNotFound) {
+            continue;
+        }
+        if ([kind isEqualToString:@"zh"] || [kind isEqualToString:@"other"]) {
+            [result addObject:@{@"lang": @"zh", @"text": seg, @"voice": [self edgeVoiceForLang:@"zh"]}];
+            prevZh = seg;
+        } else {
+            // Check if a Latin span mixes EN and DE across clause punctuation (, ; ? !)
+            NSRegularExpression *clauseRe = [NSRegularExpression regularExpressionWithPattern:@"[^,;?!]+[,;?!]?" options:0 error:nil];
+            NSArray<NSTextCheckingResult *> *matches = [clauseRe matchesInString:seg options:0 range:NSMakeRange(0, seg.length)];
+            if (matches.count > 1 && prevZh.length == 0) {
+                NSMutableArray<NSDictionary<NSString *, NSString *> *> *parts = [NSMutableArray array];
+                for (NSTextCheckingResult *m in matches) {
+                    NSString *sub = [[seg substringWithRange:m.range] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                    if (sub.length == 0) continue;
+                    NSString *subLang = [self classifyLatinSpan:sub precedingContext:@""];
+                    if (parts.count > 0 && [parts.lastObject[@"lang"] isEqualToString:subLang]) {
+                        NSMutableDictionary *prev = [parts.lastObject mutableCopy];
+                        prev[@"text"] = [NSString stringWithFormat:@"%@ %@", prev[@"text"], sub];
+                        parts[parts.count - 1] = prev;
+                    } else {
+                        [parts addObject:@{@"lang": subLang, @"text": sub, @"voice": [self edgeVoiceForLang:subLang]}];
+                    }
+                }
+                [result addObjectsFromArray:parts];
+            } else {
+                NSString *lang = [self classifyLatinSpan:seg precedingContext:prevZh];
+                [result addObject:@{@"lang": lang, @"text": seg, @"voice": [self edgeVoiceForLang:lang]}];
+            }
+            prevZh = @"";
+        }
+    }
+    return result;
 }
 
 // MARK: Public speaking API (sentence-pipelined)
@@ -1184,7 +1352,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _useEdge = (!_useClone && cfg.edgeVoiceName.length > 0 && cfg.edgeTTSBinaryPath.length > 0);
     _textBuffer = [NSMutableString string];
     _sentenceQueue = [NSMutableArray array];
-    _edgeAudioQueue = [NSMutableArray array];
+    _edgeSlots = [NSMutableArray array];
+    _edgeActiveTasks = [NSMutableArray array];
     _spokeFirst = NO;
     _cloneRequestsStarted = 0;
 }
@@ -1242,7 +1411,27 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     if ([s rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet].location == NSNotFound) return;
     if (!_spokeFirst && self.onStateChange) self.onStateChange(YES);
     _spokeFirst = YES;
-    if (_useClone || _useEdge) {
+    if (_useEdge) {
+        NSArray<NSDictionary<NSString *, NSString *> *> *spans = [self splitIntoLanguageSpans:s];
+        for (NSDictionary<NSString *, NSString *> *sp in spans) {
+            // Merge with the last still-pending slot ONLY if it uses the exact same voice and stays short
+            NSMutableDictionary *last = _edgeSlots.lastObject;
+            if (last && [last[@"state"] isEqualToString:@"pending"] &&
+                [last[@"voice"] isEqualToString:sp[@"voice"]] &&
+                ((NSString *)last[@"text"]).length + sp[@"text"].length <= 140) {
+                NSString *sep = [sp[@"lang"] isEqualToString:@"zh"] ? @"" : @" ";
+                last[@"text"] = [NSString stringWithFormat:@"%@%@%@", last[@"text"], sep, sp[@"text"]];
+            } else {
+                [_edgeSlots addObject:[@{
+                    @"text": sp[@"text"],
+                    @"voice": sp[@"voice"],
+                    @"lang": sp[@"lang"],
+                    @"state": @"pending"
+                } mutableCopy]];
+            }
+        }
+        [self pumpQueue];
+    } else if (_useClone) {
         [_sentenceQueue addObject:s];
         [self pumpQueue];
     } else {
@@ -1250,22 +1439,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     }
 }
 
-// MARK: Streaming clone & Edge neural TTS playback
+// MARK: Streaming clone & ordered parallel Edge neural TTS playback
 
 - (void)pumpQueue {
     if (_useEdge) {
-        [self playNextEdgeClipIfIdle];
-        if (_edgeFetching || _sentenceQueue.count == 0) return;
-        NSMutableString *batch = [NSMutableString stringWithString:_sentenceQueue.firstObject];
-        [_sentenceQueue removeObjectAtIndex:0];
-        if (_cloneRequestsStarted > 0) {
-            while (_sentenceQueue.count > 0 && batch.length + _sentenceQueue.firstObject.length <= 160) {
-                [batch appendString:_sentenceQueue.firstObject];
-                [_sentenceQueue removeObjectAtIndex:0];
-            }
-        }
-        _cloneRequestsStarted++;
-        [self startEdgeFetch:batch];
+        [self pumpEdgeSlots];
         return;
     }
     if (!_useClone || _requestInFlight || _sentenceQueue.count == 0) return;
@@ -1282,37 +1460,71 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [self startCloneRequest:batch];
 }
 
-- (void)startEdgeFetch:(NSString *)text {
+- (void)pumpEdgeSlots {
+    // 1. Play head slot as soon as it is ready (strictly in order)
+    while (!_player && _edgeSlots.count > 0) {
+        NSMutableDictionary *head = _edgeSlots.firstObject;
+        NSString *st = head[@"state"];
+        if ([st isEqualToString:@"ready"]) {
+            NSData *clip = head[@"data"];
+            [_edgeSlots removeObjectAtIndex:0];
+            NSError *err = nil;
+            _player = [[AVAudioPlayer alloc] initWithData:clip error:&err];
+            if (_player && !err) {
+                _player.delegate = self;
+                [_player prepareToPlay];
+                [_player play];
+                break;
+            }
+            _player = nil;
+        } else if ([st isEqualToString:@"failed"]) {
+            NSString *fallbackText = head[@"text"];
+            [_edgeSlots removeObjectAtIndex:0];
+            if (fallbackText.length > 0) [self speakWithSystemVoice:fallbackText];
+            break;
+        } else {
+            break; // Head is still fetching
+        }
+    }
+
+    // 2. Launch up to 3 concurrent edge-tts fetches in order so language switches are gapless
+    for (NSMutableDictionary *slot in _edgeSlots) {
+        if (_edgeActiveTasks.count >= 3) break;
+        if ([slot[@"state"] isEqualToString:@"pending"]) {
+            [self startEdgeFetchSlot:slot];
+        }
+    }
+}
+
+- (void)startEdgeFetchSlot:(NSMutableDictionary *)slot {
     SrutiConfig *cfg = SrutiConfig.shared;
     NSString *bin = cfg.edgeTTSBinaryPath;
-    NSString *voice = [self edgeVoiceForText:text];
-    if (bin.length == 0 || voice.length == 0) {
-        [self edgeFetchFailedWithText:text];
+    NSString *voice = slot[@"voice"];
+    NSString *text = slot[@"text"];
+    if (bin.length == 0 || voice.length == 0 || text.length == 0) {
+        slot[@"state"] = @"failed";
+        [self pumpEdgeSlots];
+        [self finishIfDone];
         return;
     }
     int pct = (int)lroundf((cfg.speechRateMultiplier - 1.0f) * 100.0f);
     NSString *rateArg = [NSString stringWithFormat:@"%@%d%%", (pct >= 0 ? @"+" : @""), pct];
     NSUInteger gen = _streamGeneration;
-    _edgeFetching = YES;
+    slot[@"state"] = @"fetching";
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:bin];
+    NSString *uid = NSUUID.UUID.UUIDString;
+    NSString *txtPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_%@.txt", uid]];
+    NSString *mp3Path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_%@.mp3", uid]];
+    [text writeToFile:txtPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    task.arguments = @[@"--no-progress", @"--voice", voice, @"--rate", rateArg, @"--file", txtPath, @"--write-media", mp3Path];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    [_edgeActiveTasks addObject:task];
 
     __weak typeof(self) ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *uid = NSUUID.UUID.UUIDString;
-        NSString *txtPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_%@.txt", uid]];
-        NSString *mp3Path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"sruti_%@.mp3", uid]];
-        [text writeToFile:txtPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:bin];
-        task.arguments = @[@"--no-progress", @"--voice", voice, @"--rate", rateArg, @"--file", txtPath, @"--write-media", mp3Path];
-        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-        task.standardError = [NSFileHandle fileHandleWithNullDevice];
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(ws) s = ws;
-            if (s && gen == s->_streamGeneration) s->_edgeTask = task;
-        });
-
         NSError *launchErr = nil;
         NSData *mp3Data = nil;
         if ([task launchAndReturnError:&launchErr]) {
@@ -1327,45 +1539,18 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(ws) s = ws;
             if (!s || gen != s->_streamGeneration) return;
-            s->_edgeTask = nil;
-            s->_edgeFetching = NO;
+            [s->_edgeActiveTasks removeObject:task];
             if (mp3Data.length > 200) {
-                [s->_edgeAudioQueue addObject:mp3Data];
-                [s playNextEdgeClipIfIdle];
-                [s pumpQueue];
-                [s finishIfDone];
+                slot[@"data"] = mp3Data;
+                slot[@"state"] = @"ready";
             } else {
-                [s edgeFetchFailedWithText:text];
+                slot[@"state"] = @"failed";
+                if (s.onNotice) s.onNotice(@"網路語音暫無法連線，已自動改用離線系統語音");
             }
+            [s pumpEdgeSlots];
+            [s finishIfDone];
         });
     });
-}
-
-- (void)playNextEdgeClipIfIdle {
-    if (_player || _edgeAudioQueue.count == 0) return;
-    NSData *clip = _edgeAudioQueue.firstObject;
-    [_edgeAudioQueue removeObjectAtIndex:0];
-    NSError *err = nil;
-    _player = [[AVAudioPlayer alloc] initWithData:clip error:&err];
-    if (!_player || err) {
-        _player = nil;
-        [self playNextEdgeClipIfIdle];
-        [self finishIfDone];
-        return;
-    }
-    _player.delegate = self;
-    [_player prepareToPlay];
-    [_player play];
-}
-
-- (void)edgeFetchFailedWithText:(NSString *)text {
-    _edgeFetching = NO;
-    _useEdge = NO;
-    if (self.onNotice) self.onNotice(@"網路語音暫無法連線，已自動改用離線系統語音");
-    if (text.length > 0) [self speakWithSystemVoice:text];
-    for (NSString *rest in _sentenceQueue) [self speakWithSystemVoice:rest];
-    [_sentenceQueue removeAllObjects];
-    [self finishIfDone];
 }
 
 - (BOOL)ensureStreamEngine {
@@ -1491,7 +1676,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)finishIfDone {
-    if (_utteranceOpen || _requestInFlight || _edgeFetching || _sentenceQueue.count > 0 || _edgeAudioQueue.count > 0 || _player != nil || _pendingBuffers > 0 || _liveUtterances.count > 0) return;
+    if (_utteranceOpen || _requestInFlight || _edgeActiveTasks.count > 0 || _sentenceQueue.count > 0 || _edgeSlots.count > 0 || _player != nil || _pendingBuffers > 0 || _liveUtterances.count > 0) return;
     if (_streamEngine) [self teardownStream];
     if (self.onStateChange) self.onStateChange(NO);
 }
@@ -1578,11 +1763,12 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)stop {
     _utteranceOpen = NO;
     [_sentenceQueue removeAllObjects];
-    [_edgeAudioQueue removeAllObjects];
+    [_edgeSlots removeAllObjects];
     _textBuffer = nil;
-    _edgeFetching = NO;
-    if (_edgeTask.isRunning) [_edgeTask terminate];
-    _edgeTask = nil;
+    for (NSTask *t in _edgeActiveTasks) {
+        if (t.isRunning) [t terminate];
+    }
+    [_edgeActiveTasks removeAllObjects];
     [self teardownStream];
     [_liveUtterances removeAllObjects];
     [_ttsTask cancel];
@@ -1615,72 +1801,641 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     (void)player; (void)flag;
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_player = nil;
-        [self playNextEdgeClipIfIdle];
-        [self pumpQueue];
+        [self pumpEdgeSlots];
         [self finishIfDone];
     });
 }
 @end
 
-// MARK: - Live Obsidian-and-Gold Audio Waveform Visualizer
+// MARK: - Apple macOS Tahoe Liquid Glass Runtime Bridge & Adaptive Helpers
+
+@protocol SrutiNSGlassEffectView <NSObject>
+@property (nonatomic, strong, nullable) NSView *contentView;
+@property (nonatomic, assign) CGFloat cornerRadius;
+@property (nonatomic, strong, nullable) NSColor *tintColor;
+@property (nonatomic, assign) NSInteger style; // 0 = Regular, 1 = Clear
+@property (nonatomic, assign) BOOL effectIsInteractive;
+@end
+
+@protocol SrutiNSGlassEffectContainerView <NSObject>
+@property (nonatomic, strong, nullable) NSView *contentView;
+@property (nonatomic, assign) CGFloat spacing;
+@end
+
+static BOOL SrutiIsDarkAppearance(NSAppearance *appearance) {
+    NSAppearance *eff = appearance ?: NSApp.effectiveAppearance;
+    NSAppearanceName best = [eff bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
+    return [best isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+static NSColor *SrutiDynamicColor(NSColor *(^provider)(BOOL isDark)) {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+        return provider(SrutiIsDarkAppearance(appearance));
+    }];
+}
+
+static NSImage *SrutiSymbolImage(NSString *name, CGFloat pointSize, NSFontWeight weight) {
+    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    if (!img) return nil;
+    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:pointSize weight:weight];
+    return [img imageWithSymbolConfiguration:cfg] ?: img;
+}
+
+static NSView *SrutiCreateGlassView(NSRect frame, CGFloat cornerRadius, NSColor *tintColor, BOOL interactive, NSInteger style, NSView **outContentView) {
+    Class glassCls = NSClassFromString(@"NSGlassEffectView");
+    if (glassCls) {
+        NSView<SrutiNSGlassEffectView> *glass = (NSView<SrutiNSGlassEffectView> *)[[glassCls alloc] initWithFrame:frame];
+        glass.cornerRadius = cornerRadius;
+        glass.style = style;
+        if (tintColor) glass.tintColor = tintColor;
+        if ([glass respondsToSelector:@selector(setEffectIsInteractive:)]) {
+            glass.effectIsInteractive = interactive;
+        }
+        NSView *inner = [[NSView alloc] initWithFrame:glass.bounds];
+        inner.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        glass.contentView = inner;
+        if (outContentView) *outContentView = inner;
+        return glass;
+    }
+    // Graceful macOS 13-15 fallback using NSVisualEffectView with continuous Apple squircle corners
+    NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:frame];
+    vev.material = (style == 1) ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
+    vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vev.state = NSVisualEffectStateActive;
+    vev.wantsLayer = YES;
+    vev.layer.cornerRadius = cornerRadius;
+    vev.layer.cornerCurve = kCACornerCurveContinuous;
+    vev.layer.masksToBounds = YES;
+    vev.layer.borderWidth = 0.75;
+    vev.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
+    if (tintColor) {
+        vev.layer.backgroundColor = [tintColor colorWithAlphaComponent:0.25].CGColor;
+    }
+    NSView *inner = [[NSView alloc] initWithFrame:vev.bounds];
+    inner.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [vev addSubview:inner];
+    if (outContentView) *outContentView = inner;
+    return vev;
+}
+
+static NSView *SrutiCreateGlassContainer(NSRect frame, CGFloat spacing, NSView **outContentView) {
+    Class containerCls = NSClassFromString(@"NSGlassEffectContainerView");
+    if (containerCls) {
+        NSView<SrutiNSGlassEffectContainerView> *container = (NSView<SrutiNSGlassEffectContainerView> *)[[containerCls alloc] initWithFrame:frame];
+        container.spacing = spacing;
+        NSView *inner = [[NSView alloc] initWithFrame:container.bounds];
+        inner.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        container.contentView = inner;
+        if (outContentView) *outContentView = inner;
+        return container;
+    }
+    NSView *plain = [[NSView alloc] initWithFrame:frame];
+    if (outContentView) *outContentView = plain;
+    return plain;
+}
+
+// MARK: - Adaptive Rounded Surface Card (Concentric Inner Well)
+
+@interface SrutiAdaptiveCardView : NSView
+@property (nonatomic, assign) CGFloat cornerRadius;
+@property (nonatomic, strong) NSColor *fillColor;
+@property (nonatomic, strong) NSColor *strokeColor;
+@property (nonatomic, assign) CGFloat borderWidth;
+@end
+
+@implementation SrutiAdaptiveCardView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        _cornerRadius = 14.0;
+        _borderWidth = 0.5;
+        _fillColor = SrutiDynamicColor(^NSColor *(BOOL isDark) {
+            return isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.065]
+                          : [NSColor colorWithCalibratedWhite:0.0 alpha:0.042];
+        });
+        _strokeColor = SrutiDynamicColor(^NSColor *(BOOL isDark) {
+            return isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12]
+                          : [NSColor colorWithCalibratedWhite:0.0 alpha:0.08];
+        });
+        [self refreshLayerColors];
+    }
+    return self;
+}
+- (void)setCornerRadius:(CGFloat)cornerRadius {
+    _cornerRadius = cornerRadius;
+    self.layer.cornerRadius = cornerRadius;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+}
+- (void)setFillColor:(NSColor *)fillColor {
+    _fillColor = fillColor;
+    [self refreshLayerColors];
+}
+- (void)setStrokeColor:(NSColor *)strokeColor {
+    _strokeColor = strokeColor;
+    [self refreshLayerColors];
+}
+- (void)setBorderWidth:(CGFloat)borderWidth {
+    _borderWidth = borderWidth;
+    self.layer.borderWidth = borderWidth;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self refreshLayerColors];
+}
+- (void)refreshLayerColors {
+    self.layer.cornerRadius = _cornerRadius;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.masksToBounds = YES;
+    self.layer.borderWidth = _borderWidth;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = self->_fillColor.CGColor;
+        self.layer.borderColor = self->_strokeColor.CGColor;
+    }];
+}
+@end
+
+// MARK: - Interactive Liquid Glass Capsule / Circle Button
+
+@interface SrutiGlassButton : NSView
+@property (nonatomic, copy) void (^onClick)(void);
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *subtitle;
+@property (nonatomic, copy) NSString *symbolName;
+@property (nonatomic, strong, nullable) NSColor *glassTint;
+@property (nonatomic, strong) NSColor *foregroundColor;
+@property (nonatomic, assign) BOOL prominent;
+@property (nonatomic, assign) BOOL circular;
+- (instancetype)initWithTitle:(nullable NSString *)title
+                     subtitle:(nullable NSString *)subtitle
+                   symbolName:(nullable NSString *)symbol
+                       height:(CGFloat)height
+                    prominent:(BOOL)prominent
+                     circular:(BOOL)circular;
+- (void)flashConfirmationWithSymbol:(NSString *)symbol title:(NSString *)title;
+@end
+
+@implementation SrutiGlassButton {
+    NSView *_glassView;
+    NSView *_glassInner;
+    NSView *_hoverOverlay;
+    NSImageView *_iconView;
+    NSTextField *_titleLabel;
+    NSTextField *_subtitleLabel;
+    NSStackView *_stack;
+    CGFloat _height;
+    BOOL _hovered;
+    BOOL _pressed;
+    NSString *_savedTitle;
+    NSString *_savedSymbol;
+    NSColor *_savedFg;
+    NSUInteger _confirmToken;
+}
+
+- (instancetype)initWithTitle:(NSString *)title
+                     subtitle:(NSString *)subtitle
+                   symbolName:(NSString *)symbol
+                       height:(CGFloat)height
+                    prominent:(BOOL)prominent
+                     circular:(BOOL)circular {
+    self = [super initWithFrame:NSMakeRect(0, 0, circular ? height : 80.0, height)];
+    if (self) {
+        _height = height;
+        _title = [title copy];
+        _subtitle = [subtitle copy];
+        _symbolName = [symbol copy];
+        _prominent = prominent;
+        _circular = circular;
+        _foregroundColor = prominent ? NSColor.whiteColor : NSColor.labelColor;
+        self.wantsLayer = YES;
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+
+        NSColor *initTint = prominent ? [NSColor.controlAccentColor colorWithAlphaComponent:0.86] : nil;
+        _glassTint = initTint;
+
+        NSView *inner = nil;
+        _glassView = SrutiCreateGlassView(self.bounds, height / 2.0, initTint, YES, 0, &inner);
+        _glassView.translatesAutoresizingMaskIntoConstraints = NO;
+        _glassInner = inner;
+        [self addSubview:_glassView];
+
+        _hoverOverlay = [[NSView alloc] initWithFrame:self.bounds];
+        _hoverOverlay.wantsLayer = YES;
+        _hoverOverlay.layer.cornerRadius = height / 2.0;
+        _hoverOverlay.layer.cornerCurve = kCACornerCurveContinuous;
+        _hoverOverlay.layer.opacity = 0.0;
+        _hoverOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+        [_glassInner addSubview:_hoverOverlay];
+
+        NSMutableArray<NSView *> *parts = [NSMutableArray array];
+        if (symbol.length > 0) {
+            _iconView = [[NSImageView alloc] init];
+            _iconView.image = SrutiSymbolImage(symbol, circular ? (height * 0.44) : 12.0, prominent ? NSFontWeightSemibold : NSFontWeightMedium);
+            _iconView.contentTintColor = _foregroundColor;
+            _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+            [parts addObject:_iconView];
+        }
+        if (title.length > 0 && !circular) {
+            _titleLabel = [NSTextField labelWithString:title];
+            _titleLabel.font = [NSFont systemFontOfSize:12.0 weight:(prominent ? NSFontWeightSemibold : NSFontWeightMedium)];
+            _titleLabel.textColor = _foregroundColor;
+            _titleLabel.lineBreakMode = NSLineBreakByClipping;
+            [parts addObject:_titleLabel];
+        }
+        if (subtitle.length > 0 && !circular) {
+            _subtitleLabel = [NSTextField labelWithString:subtitle];
+            _subtitleLabel.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+            _subtitleLabel.textColor = prominent ? [NSColor.whiteColor colorWithAlphaComponent:0.78] : NSColor.tertiaryLabelColor;
+            [parts addObject:_subtitleLabel];
+        }
+
+        _stack = [NSStackView stackViewWithViews:parts];
+        _stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        _stack.alignment = NSLayoutAttributeCenterY;
+        _stack.spacing = 5.0;
+        _stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [_glassInner addSubview:_stack];
+
+        CGFloat padX = circular ? 0.0 : (prominent ? 13.0 : 10.5);
+        NSMutableArray<NSLayoutConstraint *> *constraints = [@[
+            [self.heightAnchor constraintEqualToConstant:height],
+            [_glassView.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [_glassView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [_glassView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [_glassView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [_hoverOverlay.topAnchor constraintEqualToAnchor:_glassInner.topAnchor],
+            [_hoverOverlay.bottomAnchor constraintEqualToAnchor:_glassInner.bottomAnchor],
+            [_hoverOverlay.leadingAnchor constraintEqualToAnchor:_glassInner.leadingAnchor],
+            [_hoverOverlay.trailingAnchor constraintEqualToAnchor:_glassInner.trailingAnchor],
+            [_stack.centerYAnchor constraintEqualToAnchor:_glassInner.centerYAnchor]
+        ] mutableCopy];
+
+        if (circular) {
+            [constraints addObject:[self.widthAnchor constraintEqualToConstant:height]];
+            [constraints addObject:[_stack.centerXAnchor constraintEqualToAnchor:_glassInner.centerXAnchor]];
+        } else {
+            [constraints addObject:[_stack.leadingAnchor constraintEqualToAnchor:_glassInner.leadingAnchor constant:padX]];
+            [constraints addObject:[_stack.trailingAnchor constraintEqualToAnchor:_glassInner.trailingAnchor constant:-padX]];
+        }
+        [NSLayoutConstraint activateConstraints:constraints];
+
+        NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                          options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                            owner:self
+                                                         userInfo:nil];
+        [self addTrackingArea:ta];
+        [self refreshAppearance];
+    }
+    return self;
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self refreshAppearance];
+}
+
+- (void)refreshAppearance {
+    BOOL dark = SrutiIsDarkAppearance(self.effectiveAppearance);
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self->_hoverOverlay.layer.backgroundColor = (self->_prominent
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.16]
+            : (dark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10] : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06])).CGColor;
+        if (!NSClassFromString(@"NSGlassEffectView")) {
+            if (self->_glassTint) {
+                self->_glassView.layer.backgroundColor = [self->_glassTint colorWithAlphaComponent:0.88].CGColor;
+                self->_glassView.layer.borderColor = [NSColor.whiteColor colorWithAlphaComponent:0.20].CGColor;
+            } else {
+                self->_glassView.layer.backgroundColor = (dark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10]
+                                                               : [NSColor colorWithCalibratedWhite:1.0 alpha:0.65]).CGColor;
+                self->_glassView.layer.borderColor = (dark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.16]
+                                                           : [NSColor colorWithCalibratedWhite:0.0 alpha:0.10]).CGColor;
+            }
+        }
+    }];
+}
+
+- (void)setGlassTint:(NSColor *)glassTint {
+    _glassTint = glassTint;
+    if ([_glassView respondsToSelector:@selector(setTintColor:)]) {
+        [(id<SrutiNSGlassEffectView>)_glassView setTintColor:glassTint];
+    }
+    [self refreshAppearance];
+}
+
+- (void)setForegroundColor:(NSColor *)foregroundColor {
+    _foregroundColor = foregroundColor;
+    _iconView.contentTintColor = foregroundColor;
+    _titleLabel.textColor = foregroundColor;
+}
+
+- (void)setTitle:(NSString *)title {
+    _title = [title copy];
+    _titleLabel.stringValue = title ?: @"";
+}
+
+- (void)setSubtitle:(NSString *)subtitle {
+    _subtitle = [subtitle copy];
+    _subtitleLabel.stringValue = subtitle ?: @"";
+}
+
+- (void)setSymbolName:(NSString *)symbolName {
+    _symbolName = [symbolName copy];
+    if (symbolName.length > 0) {
+        _iconView.image = SrutiSymbolImage(symbolName, _circular ? (_height * 0.44) : 12.0, _prominent ? NSFontWeightSemibold : NSFontWeightMedium);
+    }
+}
+
+- (void)flashConfirmationWithSymbol:(NSString *)symbol title:(NSString *)title {
+    if (!_savedSymbol) {
+        _savedSymbol = _symbolName;
+        _savedTitle = _title;
+        _savedFg = _foregroundColor;
+    }
+    _confirmToken++;
+    NSUInteger tok = _confirmToken;
+    self.symbolName = symbol;
+    if (title.length > 0 && !_circular) self.title = title;
+    self.foregroundColor = NSColor.systemGreenColor;
+
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (!s || s->_confirmToken != tok) return;
+        s.symbolName = s->_savedSymbol;
+        if (!s->_circular) s.title = s->_savedTitle;
+        s.foregroundColor = s->_savedFg;
+        s->_savedSymbol = nil;
+        s->_savedTitle = nil;
+        s->_savedFg = nil;
+    });
+}
+
+- (void)updateInteractiveVisuals {
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.12;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        self->_hoverOverlay.animator.alphaValue = self->_pressed ? 1.0 : (self->_hovered ? 0.65 : 0.0);
+        self->_hoverOverlay.layer.opacity = self->_pressed ? 1.0f : (self->_hovered ? 0.65f : 0.0f);
+    }];
+    if (self.layer) {
+        CATransform3D t = _pressed ? CATransform3DMakeScale(0.96, 0.96, 1.0) : CATransform3DIdentity;
+        CGRect b = self.bounds;
+        self.layer.anchorPoint = CGPointMake(0.5, 0.5);
+        self.layer.position = CGPointMake(NSMidX(self.frame), NSMidY(self.frame));
+        (void)b;
+        [CATransaction begin];
+        [CATransaction setAnimationDuration:0.10];
+        self.layer.transform = t;
+        [CATransaction commit];
+    }
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    _hovered = YES;
+    [self updateInteractiveVisuals];
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    _hovered = NO;
+    _pressed = NO;
+    [self updateInteractiveVisuals];
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    _pressed = YES;
+    [self updateInteractiveVisuals];
+}
+- (void)mouseUp:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    BOOL inside = NSPointInRect(pt, self.bounds);
+    _pressed = NO;
+    [self updateInteractiveVisuals];
+    if (inside && self.onClick) self.onClick();
+}
+@end
+
+// MARK: - Apple-Style Segmented Mode Capsule Switcher
+
+@interface SrutiModeSegmentedPill : NSView
+@property (nonatomic, assign) SrutiMode selectedMode;
+@property (nonatomic, copy) void (^onSelectMode)(SrutiMode mode);
+@end
+
+@implementation SrutiModeSegmentedPill {
+    NSView *_thumb;
+    NSButton *_btnChat;
+    NSButton *_btnDictate;
+    NSLayoutConstraint *_thumbLeading;
+    NSLayoutConstraint *_thumbWidth;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+
+        _thumb = [[NSView alloc] init];
+        _thumb.wantsLayer = YES;
+        _thumb.layer.cornerRadius = 10.0;
+        _thumb.layer.cornerCurve = kCACornerCurveContinuous;
+        _thumb.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_thumb];
+
+        _btnChat = [self makeSegment:@"對話" tag:SrutiModeAssistant];
+        _btnDictate = [self makeSegment:@"聽寫" tag:SrutiModeDictate];
+        [self addSubview:_btnChat];
+        [self addSubview:_btnDictate];
+
+        _thumbLeading = [_thumb.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2.0];
+        _thumbWidth = [_thumb.widthAnchor constraintEqualToAnchor:_btnChat.widthAnchor];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [self.heightAnchor constraintEqualToConstant:24.0],
+            [_btnChat.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2.0],
+            [_btnChat.topAnchor constraintEqualToAnchor:self.topAnchor constant:2.0],
+            [_btnChat.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-2.0],
+            [_btnChat.widthAnchor constraintEqualToConstant:48.0],
+
+            [_btnDictate.leadingAnchor constraintEqualToAnchor:_btnChat.trailingAnchor],
+            [_btnDictate.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2.0],
+            [_btnDictate.topAnchor constraintEqualToAnchor:self.topAnchor constant:2.0],
+            [_btnDictate.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-2.0],
+            [_btnDictate.widthAnchor constraintEqualToConstant:48.0],
+
+            [_thumb.topAnchor constraintEqualToAnchor:self.topAnchor constant:2.0],
+            [_thumb.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-2.0],
+            _thumbLeading,
+            _thumbWidth
+        ]];
+
+        _selectedMode = SrutiConfig.shared.mode;
+        [self updateSelectionAnimated:NO];
+        [self refreshColors];
+    }
+    return self;
+}
+
+- (NSButton *)makeSegment:(NSString *)title tag:(NSInteger)tag {
+    NSButton *b = [[NSButton alloc] init];
+    b.title = title;
+    b.bordered = NO;
+    b.tag = tag;
+    b.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+    b.target = self;
+    b.action = @selector(segmentClicked:);
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    return b;
+}
+
+- (void)segmentClicked:(NSButton *)sender {
+    SrutiMode m = (SrutiMode)sender.tag;
+    if (m != _selectedMode) {
+        _selectedMode = m;
+        [self updateSelectionAnimated:YES];
+        if (self.onSelectMode) self.onSelectMode(m);
+    }
+}
+
+- (void)setSelectedMode:(SrutiMode)selectedMode {
+    SrutiMode clamped = (selectedMode == SrutiModeDictate) ? SrutiModeDictate : SrutiModeAssistant;
+    if (_selectedMode == clamped) return;
+    _selectedMode = clamped;
+    [self updateSelectionAnimated:YES];
+}
+
+- (void)updateSelectionAnimated:(BOOL)animated {
+    CGFloat targetX = (_selectedMode == SrutiModeDictate) ? 50.0 : 2.0;
+    if (animated) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.20;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            self->_thumbLeading.animator.constant = targetX;
+        }];
+    } else {
+        _thumbLeading.constant = targetX;
+    }
+    [self refreshColors];
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self refreshColors];
+}
+
+- (void)refreshColors {
+    BOOL dark = SrutiIsDarkAppearance(self.effectiveAppearance);
+    self.layer.cornerRadius = 12.0;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.borderWidth = 0.5;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = (dark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.08]
+                                           : [NSColor colorWithCalibratedWhite:0.0 alpha:0.055]).CGColor;
+        self.layer.borderColor = (dark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12]
+                                       : [NSColor colorWithCalibratedWhite:0.0 alpha:0.08]).CGColor;
+        self->_thumb.layer.backgroundColor = (dark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.20]
+                                                   : [NSColor colorWithCalibratedWhite:1.0 alpha:0.92]).CGColor;
+        self->_thumb.layer.shadowColor = NSColor.blackColor.CGColor;
+        self->_thumb.layer.shadowOpacity = dark ? 0.25f : 0.12f;
+        self->_thumb.layer.shadowRadius = 2.0;
+        self->_thumb.layer.shadowOffset = CGSizeMake(0, -0.5);
+    }];
+    _btnChat.contentTintColor = (_selectedMode == SrutiModeAssistant) ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    _btnDictate.contentTintColor = (_selectedMode == SrutiModeDictate) ? NSColor.labelColor : NSColor.secondaryLabelColor;
+}
+@end
+
+// MARK: - Live 60fps Apple Acoustic Waveform Visualizer
 
 @interface SrutiWaveformView : NSView
 @property (nonatomic, assign) float level;
 @property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL speakingMode;
 @end
 
 @implementation SrutiWaveformView {
-    float _bars[12];
+    float _bars[9];
+    float _targetLevel;
+    NSTimer *_animTimer;
+    double _phase;
 }
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        for (int i = 0; i < 12; i++) _bars[i] = 0.12f;
+        for (int i = 0; i < 9; i++) _bars[i] = 0.16f;
     }
     return self;
 }
+- (void)dealloc {
+    [_animTimer invalidate];
+}
 - (void)setLevel:(float)level {
     _level = level;
-    for (int i = 11; i > 0; i--) {
-        _bars[i] = _bars[i - 1] * 0.88f;
-    }
-    _bars[0] = fmaxf(0.12f, fminf(1.0f, level));
-    [self setNeedsDisplay:YES];
+    _targetLevel = fmaxf(0.14f, fminf(1.0f, level));
 }
 - (void)setActive:(BOOL)active {
+    if (_active == active) return;
     _active = active;
-    if (!active) {
-        for (int i = 0; i < 12; i++) _bars[i] = 0.12f;
+    [self syncTimer];
+}
+- (void)setSpeakingMode:(BOOL)speakingMode {
+    if (_speakingMode == speakingMode) return;
+    _speakingMode = speakingMode;
+    [self syncTimer];
+}
+- (void)syncTimer {
+    BOOL shouldRun = _active || _speakingMode;
+    if (shouldRun && !_animTimer) {
+        __weak typeof(self) ws = self;
+        _animTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 45.0) repeats:YES block:^(NSTimer *t) {
+            (void)t;
+            [ws stepAnimation];
+        }];
+    } else if (!shouldRun && _animTimer) {
+        [_animTimer invalidate];
+        _animTimer = nil;
+        for (int i = 0; i < 9; i++) _bars[i] = 0.16f;
+        [self setNeedsDisplay:YES];
+    }
+}
+- (void)stepAnimation {
+    _phase += 0.24;
+    static const float bell[9] = {0.36f, 0.56f, 0.78f, 0.94f, 1.0f, 0.94f, 0.78f, 0.56f, 0.36f};
+    for (int i = 0; i < 9; i++) {
+        float wave = 0.5f + 0.5f * sinf((float)_phase + (float)i * 0.85f);
+        float base = _active ? _targetLevel : (0.28f + 0.36f * wave);
+        float desired = fmaxf(0.16f, fminf(1.0f, (0.22f + 0.78f * base) * bell[i] * (0.72f + 0.28f * wave)));
+        _bars[i] += (desired - _bars[i]) * 0.32f;
     }
     [self setNeedsDisplay:YES];
 }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    if (!_active) return;
-    NSColor *gold = [NSColor colorWithCalibratedRed:0.86 green:0.69 blue:0.35 alpha:0.95];
+    if (!_active && !_speakingMode) return;
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
-    int count = 12;
-    CGFloat barW = 2.6;
+    int count = 9;
+    CGFloat barW = 2.8;
     CGFloat gap = (w - count * barW) / (count - 1);
+    NSColor *baseColor = _active ? NSColor.systemRedColor : NSColor.controlAccentColor;
     for (int i = 0; i < count; i++) {
-        // Symmetric bell profile
-        int dist = abs(i - 5);
-        float amp = _bars[dist % 6];
-        CGFloat bh = fmaxf(3.0f, (CGFloat)amp * (h - 2.0f));
+        float amp = _bars[i];
+        CGFloat bh = fmaxf(3.2f, (CGFloat)amp * (h - 2.0f));
         CGFloat x = i * (barW + gap);
         CGFloat y = (h - bh) / 2.0;
-        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, y, barW, bh) xRadius:1.3 yRadius:1.3];
-        [[gold colorWithAlphaComponent:(0.45 + 0.55 * amp)] setFill];
+        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, y, barW, bh) xRadius:barW / 2.0 yRadius:barW / 2.0];
+        [[baseColor colorWithAlphaComponent:(0.48 + 0.52 * amp)] setFill];
         [p fill];
     }
 }
 @end
 
-// MARK: - Floating Non-Activating Obsidian Glass HUD Panel
+// MARK: - Floating Non-Activating Apple Liquid Glass HUD Panel
 
 @interface SrutiHUDPanel : NSPanel <NSTextFieldDelegate>
 @property (nonatomic, copy) void (^onMicToggle)(void);
+@property (nonatomic, copy) void (^onModeSelect)(SrutiMode mode);
 @property (nonatomic, copy) void (^onSubmitText)(NSString *text);
 @property (nonatomic, copy) void (^onStopSpeaking)(void);
 @property (nonatomic, copy) void (^onCopy)(void);
@@ -1688,6 +2443,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 @property (nonatomic, copy) void (^onClear)(void);
 @property (nonatomic, copy) void (^onClose)(void);
 
+- (void)presentAnimated;
+- (void)dismissAnimated;
 - (void)setStatus:(NSString *)text color:(NSColor *)color listening:(BOOL)listening;
 - (void)setContextBadge:(NSString *)badge;
 - (void)setAudioLevel:(float)level active:(BOOL)active;
@@ -1699,39 +2456,57 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 @end
 
 @implementation SrutiHUDPanel {
+    NSView *_brandBadge;
+    NSImageView *_brandIcon;
+    SrutiModeSegmentedPill *_modeSegment;
+    SrutiAdaptiveCardView *_contextPill;
+    NSImageView *_contextIcon;
+    NSTextField *_contextLabel;
+    SrutiWaveformView *_waveform;
     NSView *_statusDot;
     NSTextField *_statusLabel;
-    NSTextField *_modeBadge;
-    NSTextField *_contextBadge;
-    SrutiWaveformView *_waveform;
+    NSTextField *_shortcutHints;
+    NSImageView *_transcriptIcon;
     NSTextField *_transcriptLabel;
     NSTextView *_responseTextView;
+    NSTextField *_emptyResponsePlaceholder;
+    SrutiAdaptiveCardView *_inputCapsule;
     NSTextField *_inputField;
-    NSButton *_micButton;
-    NSButton *_stopSpeakButton;
-    NSColor *_goldAccent;
+    NSButton *_sendButton;
+    SrutiGlassButton *_micButton;
+    SrutiGlassButton *_stopSpeakButton;
+    SrutiGlassButton *_copyButton;
+    SrutiGlassButton *_obsidianButton;
+    SrutiGlassButton *_clearButton;
+    NSDictionary *_responseAttributes;
 }
 
 - (instancetype)init {
-    CGFloat w = 560.0, h = 355.0;
+    CGFloat w = 580.0, h = 382.0;
     NSRect sf = NSScreen.mainScreen ? NSScreen.mainScreen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-    NSRect rect = NSMakeRect(NSMidX(sf) - w / 2.0, NSMinY(sf) + 90.0, w, h);
+    NSRect rect = NSMakeRect(NSMidX(sf) - w / 2.0, NSMinY(sf) + 96.0, w, h);
     self = [super initWithContentRect:rect
-                            styleMask:(NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView)
+                            styleMask:(NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskBorderless)
                               backing:NSBackingStoreBuffered
                                 defer:NO];
     if (self) {
-        _goldAccent = [NSColor colorWithCalibratedRed:0.84 green:0.67 blue:0.34 alpha:1.0];
         self.floatingPanel = YES;
         self.level = NSFloatingWindowLevel;
         self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-        self.titleVisibility = NSWindowTitleHidden;
-        self.titlebarAppearsTransparent = YES;
         self.movableByWindowBackground = YES;
         self.backgroundColor = NSColor.clearColor;
         self.opaque = NO;
         self.hasShadow = YES;
         self.hidesOnDeactivate = NO;
+
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.lineSpacing = 4.5;
+        ps.paragraphSpacing = 6.0;
+        _responseAttributes = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: NSColor.labelColor,
+            NSParagraphStyleAttributeName: ps
+        };
         [self buildUI];
     }
     return self;
@@ -1739,121 +2514,210 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 - (BOOL)canBecomeKeyWindow { return YES; }
 
-- (NSButton *)makeButton:(NSString *)title symbol:(NSString *)sym tint:(NSColor *)tint action:(SEL)sel {
-    NSButton *b = [[NSButton alloc] init];
-    b.title = title;
-    b.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
-    b.imagePosition = NSImageLeading;
-    b.bezelStyle = NSBezelStyleRounded;
-    b.controlSize = NSControlSizeSmall;
-    b.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    b.contentTintColor = tint;
-    b.target = self;
-    b.action = sel;
-    return b;
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    if (self.onClose) self.onClose();
+}
+
+- (void)presentAnimated {
+    if (self.isVisible && self.alphaValue > 0.95) {
+        [self orderFrontRegardless];
+        return;
+    }
+    NSRect target = self.frame;
+    NSRect start = NSOffsetRect(target, 0, -10.0);
+    self.alphaValue = 0.0;
+    [self setFrame:start display:NO];
+    [self orderFrontRegardless];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.22;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+        self.animator.alphaValue = 1.0;
+        [self.animator setFrame:target display:YES];
+    }];
+}
+
+- (void)dismissAnimated {
+    if (!self.isVisible) return;
+    NSRect current = self.frame;
+    NSRect endRect = NSOffsetRect(current, 0, -8.0);
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.16;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        self.animator.alphaValue = 0.0;
+        [self.animator setFrame:endRect display:YES];
+    } completionHandler:^{
+        [self orderOut:nil];
+        [self setFrame:current display:NO];
+        self.alphaValue = 1.0;
+    }];
 }
 
 - (void)buildUI {
-    NSVisualEffectView *visual = [[NSVisualEffectView alloc] initWithFrame:self.contentView.bounds];
-    visual.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    visual.material = NSVisualEffectMaterialHUDWindow;
-    visual.state = NSVisualEffectStateActive;
-    visual.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    visual.wantsLayer = YES;
-    visual.layer.cornerRadius = 18.0;
-    visual.layer.masksToBounds = YES;
-    visual.layer.borderWidth = 1.0;
-    visual.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.15].CGColor;
-    self.contentView = visual;
+    // Root surface: Genuine macOS 26 Tahoe NSGlassEffectView (adaptive Light & Dark Liquid Glass)
+    NSView *glassInner = nil;
+    NSView *rootGlass = SrutiCreateGlassView(self.contentView.bounds, 26.0, nil, NO, 0, &glassInner);
+    rootGlass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.contentView = rootGlass;
+
+    // 1. Header Bar: Brand Glyph + Śruti + Segmented Mode Pill + Context Pill + Live Waveform + Close
+    _brandBadge = [[NSView alloc] init];
+    _brandBadge.wantsLayer = YES;
+    _brandBadge.layer.cornerRadius = 8.0;
+    _brandBadge.layer.cornerCurve = kCACornerCurveContinuous;
+    _brandBadge.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.16].CGColor;
+    _brandBadge.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _brandIcon = [[NSImageView alloc] init];
+    _brandIcon.image = SrutiSymbolImage(@"waveform", 12.5, NSFontWeightSemibold);
+    _brandIcon.contentTintColor = NSColor.controlAccentColor;
+    _brandIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [_brandBadge addSubview:_brandIcon];
+    [NSLayoutConstraint activateConstraints:@[
+        [_brandBadge.widthAnchor constraintEqualToConstant:24.0],
+        [_brandBadge.heightAnchor constraintEqualToConstant:24.0],
+        [_brandIcon.centerXAnchor constraintEqualToAnchor:_brandBadge.centerXAnchor],
+        [_brandIcon.centerYAnchor constraintEqualToAnchor:_brandBadge.centerYAnchor]
+    ]];
 
     NSTextField *titleLbl = [NSTextField labelWithString:@"Śruti"];
-    titleLbl.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
-    titleLbl.textColor = _goldAccent;
+    titleLbl.font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightSemibold];
+    titleLbl.textColor = NSColor.labelColor;
 
     NSTextField *devLbl = [NSTextField labelWithString:@"श्रुति"];
-    devLbl.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
-    devLbl.textColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.45];
+    devLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    devLbl.textColor = NSColor.tertiaryLabelColor;
 
-    _modeBadge = [NSTextField labelWithString:[NSString stringWithFormat:@" %@ ", SrutiModeDisplayName(SrutiConfig.shared.mode)]];
-    _modeBadge.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _modeBadge.textColor = [NSColor colorWithCalibratedWhite:0.92 alpha:0.92];
-    _modeBadge.wantsLayer = YES;
-    _modeBadge.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor;
-    _modeBadge.layer.cornerRadius = 6.0;
+    _modeSegment = [[SrutiModeSegmentedPill alloc] initWithFrame:NSZeroRect];
+    __weak typeof(self) ws = self;
+    _modeSegment.onSelectMode = ^(SrutiMode mode) {
+        __strong typeof(ws) s = ws;
+        if (s && s.onModeSelect) s.onModeSelect(mode);
+    };
 
-    _contextBadge = [NSTextField labelWithString:@""];
-    _contextBadge.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _contextBadge.textColor = _goldAccent;
-    _contextBadge.wantsLayer = YES;
-    _contextBadge.layer.backgroundColor = [_goldAccent colorWithAlphaComponent:0.14].CGColor;
-    _contextBadge.layer.cornerRadius = 6.0;
-    _contextBadge.hidden = YES;
+    _contextPill = [[SrutiAdaptiveCardView alloc] initWithFrame:NSZeroRect];
+    _contextPill.cornerRadius = 11.0;
+    _contextPill.translatesAutoresizingMaskIntoConstraints = NO;
+    _contextPill.hidden = YES;
 
-    _waveform = [[SrutiWaveformView alloc] initWithFrame:NSMakeRect(0, 0, 56, 18)];
+    _contextIcon = [[NSImageView alloc] init];
+    _contextIcon.image = SrutiSymbolImage(@"macwindow", 10.0, NSFontWeightMedium);
+    _contextIcon.contentTintColor = NSColor.secondaryLabelColor;
+    _contextIcon.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _contextLabel = [NSTextField labelWithString:@""];
+    _contextLabel.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _contextLabel.textColor = NSColor.secondaryLabelColor;
+    _contextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSStackView *ctxStack = [NSStackView stackViewWithViews:@[_contextIcon, _contextLabel]];
+    ctxStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    ctxStack.alignment = NSLayoutAttributeCenterY;
+    ctxStack.spacing = 4.0;
+    ctxStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_contextPill addSubview:ctxStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [_contextPill.heightAnchor constraintEqualToConstant:22.0],
+        [ctxStack.leadingAnchor constraintEqualToAnchor:_contextPill.leadingAnchor constant:8.0],
+        [ctxStack.trailingAnchor constraintEqualToAnchor:_contextPill.trailingAnchor constant:-8.0],
+        [ctxStack.centerYAnchor constraintEqualToAnchor:_contextPill.centerYAnchor],
+        [_contextPill.widthAnchor constraintLessThanOrEqualToConstant:155.0]
+    ]];
+
+    _waveform = [[SrutiWaveformView alloc] initWithFrame:NSMakeRect(0, 0, 48, 18)];
     _waveform.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [_waveform.widthAnchor constraintEqualToConstant:56.0],
+        [_waveform.widthAnchor constraintEqualToConstant:48.0],
         [_waveform.heightAnchor constraintEqualToConstant:18.0]
     ]];
 
-    NSButton *closeBtn = [[NSButton alloc] init];
-    closeBtn.bordered = NO;
-    closeBtn.image = [NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"關閉"];
-    closeBtn.contentTintColor = [NSColor colorWithCalibratedWhite:0.75 alpha:0.85];
-    closeBtn.target = self;
-    closeBtn.action = @selector(handleClose);
+    SrutiGlassButton *closeBtn = [[SrutiGlassButton alloc] initWithTitle:nil subtitle:nil symbolName:@"xmark" height:24.0 prominent:NO circular:YES];
+    closeBtn.foregroundColor = NSColor.secondaryLabelColor;
+    closeBtn.toolTip = @"隱藏浮動視窗 (Esc)";
+    closeBtn.onClick = ^{ [ws handleClose]; };
 
-    NSView *spacer1 = [[NSView alloc] init];
-    NSStackView *header = [NSStackView stackViewWithViews:@[titleLbl, devLbl, _modeBadge, _contextBadge, spacer1, _waveform, closeBtn]];
+    NSView *headerSpacer = [[NSView alloc] init];
+    [headerSpacer setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSStackView *header = [NSStackView stackViewWithViews:@[_brandBadge, titleLbl, devLbl, _modeSegment, _contextPill, headerSpacer, _waveform, closeBtn]];
     header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     header.alignment = NSLayoutAttributeCenterY;
     header.spacing = 7.0;
     header.translatesAutoresizingMaskIntoConstraints = NO;
 
+    // 2. Status Row: Breathing Status Indicator + Crisp Secondary Label + Keycap Hints
     _statusDot = [[NSView alloc] init];
     _statusDot.wantsLayer = YES;
-    _statusDot.layer.cornerRadius = 4.0;
+    _statusDot.layer.cornerRadius = 3.5;
     _statusDot.layer.backgroundColor = NSColor.systemGreenColor.CGColor;
     _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
-        [_statusDot.widthAnchor constraintEqualToConstant:8.0],
-        [_statusDot.heightAnchor constraintEqualToConstant:8.0]
+        [_statusDot.widthAnchor constraintEqualToConstant:7.0],
+        [_statusDot.heightAnchor constraintEqualToConstant:7.0]
     ]];
 
-    _statusLabel = [NSTextField labelWithString:@"就緒 · ⌥Space 對話 · ⌥⇧Space 聽寫 · ⌥E 選字改寫"];
-    _statusLabel.font = [NSFont systemFontOfSize:11.2 weight:NSFontWeightMedium];
-    _statusLabel.textColor = [NSColor colorWithCalibratedWhite:0.82 alpha:0.9];
+    _statusLabel = [NSTextField labelWithString:@"就緒 · 本機離線 Gemma 4"];
+    _statusLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _statusLabel.textColor = NSColor.secondaryLabelColor;
     _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    NSStackView *statusRow = [NSStackView stackViewWithViews:@[_statusDot, _statusLabel]];
+    _shortcutHints = [NSTextField labelWithString:@"⌥Space 對話 · ⌥⇧Space 聽寫 · ⌥E 改寫"];
+    _shortcutHints.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    _shortcutHints.textColor = NSColor.tertiaryLabelColor;
+    [_shortcutHints setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSView *statusSpacer = [[NSView alloc] init];
+    [statusSpacer setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSStackView *statusRow = [NSStackView stackViewWithViews:@[_statusDot, _statusLabel, statusSpacer, _shortcutHints]];
     statusRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     statusRow.alignment = NSLayoutAttributeCenterY;
     statusRow.spacing = 6.0;
     statusRow.translatesAutoresizingMaskIntoConstraints = NO;
 
+    // 3. Spoken Transcript Card (Concentric 14pt Adaptive Surface)
+    SrutiAdaptiveCardView *transcriptBox = [[SrutiAdaptiveCardView alloc] initWithFrame:NSZeroRect];
+    transcriptBox.cornerRadius = 14.0;
+    transcriptBox.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _transcriptIcon = [[NSImageView alloc] init];
+    _transcriptIcon.image = SrutiSymbolImage(@"quote.opening", 11.0, NSFontWeightMedium);
+    _transcriptIcon.contentTintColor = NSColor.tertiaryLabelColor;
+    _transcriptIcon.translatesAutoresizingMaskIntoConstraints = NO;
+
     _transcriptLabel = [NSTextField wrappingLabelWithString:@""];
     _transcriptLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
-    _transcriptLabel.textColor = [NSColor colorWithCalibratedWhite:0.96 alpha:0.95];
+    _transcriptLabel.textColor = NSColor.labelColor;
     _transcriptLabel.maximumNumberOfLines = 3;
-    _transcriptLabel.placeholderString = @"按 ⌥Space 對話、⌥⇧Space 聽寫潤飾、或選中文字按 ⌥E 語音改寫…";
+    _transcriptLabel.placeholderString = @"按下 ⌥Space 開始說話、⌥⇧Space 聽寫潤飾，或選取文字按 ⌥E…";
     _transcriptLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSView *transcriptBox = [[NSView alloc] init];
-    transcriptBox.wantsLayer = YES;
-    transcriptBox.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.06].CGColor;
-    transcriptBox.layer.cornerRadius = 10.0;
-    transcriptBox.translatesAutoresizingMaskIntoConstraints = NO;
+    [transcriptBox addSubview:_transcriptIcon];
     [transcriptBox addSubview:_transcriptLabel];
     [NSLayoutConstraint activateConstraints:@[
-        [_transcriptLabel.topAnchor constraintEqualToAnchor:transcriptBox.topAnchor constant:8],
-        [_transcriptLabel.bottomAnchor constraintEqualToAnchor:transcriptBox.bottomAnchor constant:-8],
-        [_transcriptLabel.leadingAnchor constraintEqualToAnchor:transcriptBox.leadingAnchor constant:10],
-        [_transcriptLabel.trailingAnchor constraintEqualToAnchor:transcriptBox.trailingAnchor constant:-10],
-        [transcriptBox.heightAnchor constraintGreaterThanOrEqualToConstant:36]
+        [_transcriptIcon.leadingAnchor constraintEqualToAnchor:transcriptBox.leadingAnchor constant:12.0],
+        [_transcriptIcon.topAnchor constraintEqualToAnchor:transcriptBox.topAnchor constant:11.0],
+        [_transcriptIcon.widthAnchor constraintEqualToConstant:14.0],
+        [_transcriptLabel.topAnchor constraintEqualToAnchor:transcriptBox.topAnchor constant:9.0],
+        [_transcriptLabel.bottomAnchor constraintEqualToAnchor:transcriptBox.bottomAnchor constant:-9.0],
+        [_transcriptLabel.leadingAnchor constraintEqualToAnchor:_transcriptIcon.trailingAnchor constant:7.0],
+        [_transcriptLabel.trailingAnchor constraintEqualToAnchor:transcriptBox.trailingAnchor constant:-12.0],
+        [transcriptBox.heightAnchor constraintGreaterThanOrEqualToConstant:38.0]
     ]];
+
+    // 4. Response Reading Surface (Concentric 16pt Legible Reading Plane inside Liquid Glass)
+    SrutiAdaptiveCardView *responseCard = [[SrutiAdaptiveCardView alloc] initWithFrame:NSZeroRect];
+    responseCard.cornerRadius = 16.0;
+    responseCard.fillColor = SrutiDynamicColor(^NSColor *(BOOL isDark) {
+        return isDark ? [NSColor colorWithCalibratedWhite:0.0 alpha:0.18]
+                      : [NSColor colorWithCalibratedWhite:1.0 alpha:0.46];
+    });
+    responseCard.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSScrollView *scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
+    scroll.scrollerStyle = NSScrollerStyleOverlay;
     scroll.drawsBackground = NO;
     scroll.borderType = NSNoBorder;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1862,98 +2726,269 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     _responseTextView.editable = NO;
     _responseTextView.selectable = YES;
     _responseTextView.drawsBackground = NO;
-    _responseTextView.textColor = [NSColor colorWithCalibratedWhite:0.94 alpha:1.0];
+    _responseTextView.textColor = NSColor.labelColor;
     _responseTextView.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
-    _responseTextView.textContainerInset = NSMakeSize(4, 6);
+    _responseTextView.textContainerInset = NSMakeSize(10, 10);
     _responseTextView.autoresizingMask = NSViewWidthSizable;
     scroll.documentView = _responseTextView;
 
+    _emptyResponsePlaceholder = [NSTextField labelWithString:@"回覆與潤飾結果會即時串流顯示於此"];
+    _emptyResponsePlaceholder.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    _emptyResponsePlaceholder.textColor = NSColor.tertiaryLabelColor;
+    _emptyResponsePlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [responseCard addSubview:scroll];
+    [responseCard addSubview:_emptyResponsePlaceholder];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:responseCard.topAnchor constant:2.0],
+        [scroll.bottomAnchor constraintEqualToAnchor:responseCard.bottomAnchor constant:-2.0],
+        [scroll.leadingAnchor constraintEqualToAnchor:responseCard.leadingAnchor constant:2.0],
+        [scroll.trailingAnchor constraintEqualToAnchor:responseCard.trailingAnchor constant:-2.0],
+        [_emptyResponsePlaceholder.centerXAnchor constraintEqualToAnchor:responseCard.centerXAnchor],
+        [_emptyResponsePlaceholder.centerYAnchor constraintEqualToAnchor:responseCard.centerYAnchor],
+        [responseCard.heightAnchor constraintGreaterThanOrEqualToConstant:132.0]
+    ]];
+
+    // 5. Spotlight-Style Liquid Capsule Input Field
+    _inputCapsule = [[SrutiAdaptiveCardView alloc] initWithFrame:NSZeroRect];
+    _inputCapsule.cornerRadius = 18.0;
+    _inputCapsule.borderWidth = 0.75;
+    _inputCapsule.fillColor = SrutiDynamicColor(^NSColor *(BOOL isDark) {
+        return isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.08]
+                      : [NSColor colorWithCalibratedWhite:1.0 alpha:0.62];
+    });
+    _inputCapsule.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSImageView *promptIcon = [[NSImageView alloc] init];
+    promptIcon.image = SrutiSymbolImage(@"sparkles", 13.0, NSFontWeightMedium);
+    promptIcon.contentTintColor = NSColor.tertiaryLabelColor;
+    promptIcon.translatesAutoresizingMaskIntoConstraints = NO;
+
     _inputField = [[NSTextField alloc] init];
-    _inputField.placeholderString = @"也可打字按 Enter（支援「翻成德文」「看截圖」「存筆記」…）";
-    _inputField.font = [NSFont systemFontOfSize:12.5];
+    _inputField.placeholderString = @"輸入文字或語音指令（例如「翻成德文」「看截圖」「存筆記」）…";
+    _inputField.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular];
+    _inputField.textColor = NSColor.labelColor;
+    _inputField.drawsBackground = NO;
+    _inputField.bordered = NO;
     _inputField.focusRingType = NSFocusRingTypeNone;
-    _inputField.bezelStyle = NSTextFieldRoundedBezel;
     _inputField.delegate = self;
     _inputField.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _micButton = [self makeButton:@" 說話 (⌥Space)" symbol:@"mic.fill" tint:_goldAccent action:@selector(handleMic)];
-    _stopSpeakButton = [self makeButton:@" 靜音" symbol:@"speaker.slash.fill" tint:NSColor.systemOrangeColor action:@selector(handleStopSpeak)];
-    _stopSpeakButton.hidden = YES;
-    NSButton *copyBtn = [self makeButton:@" 複製" symbol:@"doc.on.doc" tint:NSColor.whiteColor action:@selector(handleCopy)];
-    NSButton *obsBtn = [self makeButton:@" 存 Obsidian" symbol:@"tray.and.arrow.down" tint:NSColor.whiteColor action:@selector(handleSaveObsidian)];
-    NSButton *clrBtn = [self makeButton:@" 清空" symbol:@"trash" tint:[NSColor colorWithCalibratedWhite:0.75 alpha:1.0] action:@selector(handleClear)];
+    _sendButton = [[NSButton alloc] init];
+    _sendButton.bordered = NO;
+    _sendButton.image = SrutiSymbolImage(@"arrow.up.circle.fill", 20.0, NSFontWeightMedium);
+    _sendButton.contentTintColor = NSColor.tertiaryLabelColor;
+    _sendButton.target = self;
+    _sendButton.action = @selector(handleSendInput);
+    _sendButton.toolTip = @"送出 (Return)";
+    _sendButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSView *spacer2 = [[NSView alloc] init];
-    NSStackView *toolbar = [NSStackView stackViewWithViews:@[_micButton, _stopSpeakButton, spacer2, copyBtn, obsBtn, clrBtn]];
+    [_inputCapsule addSubview:promptIcon];
+    [_inputCapsule addSubview:_inputField];
+    [_inputCapsule addSubview:_sendButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [_inputCapsule.heightAnchor constraintEqualToConstant:36.0],
+        [promptIcon.leadingAnchor constraintEqualToAnchor:_inputCapsule.leadingAnchor constant:12.0],
+        [promptIcon.centerYAnchor constraintEqualToAnchor:_inputCapsule.centerYAnchor],
+        [promptIcon.widthAnchor constraintEqualToConstant:16.0],
+        [_inputField.leadingAnchor constraintEqualToAnchor:promptIcon.trailingAnchor constant:7.0],
+        [_inputField.trailingAnchor constraintEqualToAnchor:_sendButton.leadingAnchor constant:-6.0],
+        [_inputField.centerYAnchor constraintEqualToAnchor:_inputCapsule.centerYAnchor],
+        [_sendButton.trailingAnchor constraintEqualToAnchor:_inputCapsule.trailingAnchor constant:-7.0],
+        [_sendButton.centerYAnchor constraintEqualToAnchor:_inputCapsule.centerYAnchor],
+        [_sendButton.widthAnchor constraintEqualToConstant:24.0],
+        [_sendButton.heightAnchor constraintEqualToConstant:24.0]
+    ]];
+
+    // 6. Floating Liquid Glass Toolbar (Wrapped in NSGlassEffectContainerView for native optical merging)
+    NSView *toolbarInner = nil;
+    NSView *toolbarContainer = SrutiCreateGlassContainer(NSZeroRect, 8.0, &toolbarInner);
+    toolbarContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _micButton = [[SrutiGlassButton alloc] initWithTitle:@"說話" subtitle:@"⌥Space" symbolName:@"mic.fill" height:30.0 prominent:YES circular:NO];
+    _micButton.onClick = ^{ [ws handleMic]; };
+
+    _stopSpeakButton = [[SrutiGlassButton alloc] initWithTitle:@"靜音" subtitle:nil symbolName:@"speaker.slash.fill" height:30.0 prominent:YES circular:NO];
+    _stopSpeakButton.glassTint = [NSColor.systemOrangeColor colorWithAlphaComponent:0.88];
+    _stopSpeakButton.hidden = YES;
+    _stopSpeakButton.onClick = ^{ [ws handleStopSpeak]; };
+
+    _copyButton = [[SrutiGlassButton alloc] initWithTitle:@"複製" subtitle:nil symbolName:@"doc.on.doc" height:30.0 prominent:NO circular:NO];
+    _copyButton.onClick = ^{ [ws handleCopy]; };
+
+    _obsidianButton = [[SrutiGlassButton alloc] initWithTitle:@"存筆記" subtitle:nil symbolName:@"tray.and.arrow.down" height:30.0 prominent:NO circular:NO];
+    _obsidianButton.toolTip = @"儲存到 Obsidian Inbox";
+    _obsidianButton.onClick = ^{ [ws handleSaveObsidian]; };
+
+    _clearButton = [[SrutiGlassButton alloc] initWithTitle:nil subtitle:nil symbolName:@"trash" height:30.0 prominent:NO circular:YES];
+    _clearButton.foregroundColor = NSColor.secondaryLabelColor;
+    _clearButton.toolTip = @"清空目前對話";
+    _clearButton.onClick = ^{ [ws handleClear]; };
+
+    NSView *toolbarSpacer = [[NSView alloc] init];
+    [toolbarSpacer setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSStackView *toolbar = [NSStackView stackViewWithViews:@[_micButton, _stopSpeakButton, toolbarSpacer, _copyButton, _obsidianButton, _clearButton]];
     toolbar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     toolbar.alignment = NSLayoutAttributeCenterY;
-    toolbar.spacing = 6.0;
+    toolbar.spacing = 7.0;
     toolbar.translatesAutoresizingMaskIntoConstraints = NO;
+    [toolbarInner addSubview:toolbar];
+    [NSLayoutConstraint activateConstraints:@[
+        [toolbar.topAnchor constraintEqualToAnchor:toolbarInner.topAnchor],
+        [toolbar.bottomAnchor constraintEqualToAnchor:toolbarInner.bottomAnchor],
+        [toolbar.leadingAnchor constraintEqualToAnchor:toolbarInner.leadingAnchor],
+        [toolbar.trailingAnchor constraintEqualToAnchor:toolbarInner.trailingAnchor],
+        [toolbarContainer.heightAnchor constraintEqualToConstant:30.0]
+    ]];
 
-    NSStackView *root = [NSStackView stackViewWithViews:@[header, statusRow, transcriptBox, scroll, _inputField, toolbar]];
+    // Master Vertical Stack
+    NSStackView *root = [NSStackView stackViewWithViews:@[header, statusRow, transcriptBox, responseCard, _inputCapsule, toolbarContainer]];
     root.orientation = NSUserInterfaceLayoutOrientationVertical;
     root.alignment = NSLayoutAttributeLeading;
-    root.spacing = 8.0;
+    root.spacing = 10.0;
     root.translatesAutoresizingMaskIntoConstraints = NO;
-    [visual addSubview:root];
+    [glassInner addSubview:root];
 
     [NSLayoutConstraint activateConstraints:@[
-        [root.topAnchor constraintEqualToAnchor:visual.topAnchor constant:14],
-        [root.bottomAnchor constraintEqualToAnchor:visual.bottomAnchor constant:-12],
-        [root.leadingAnchor constraintEqualToAnchor:visual.leadingAnchor constant:16],
-        [root.trailingAnchor constraintEqualToAnchor:visual.trailingAnchor constant:-16],
+        [root.topAnchor constraintEqualToAnchor:glassInner.topAnchor constant:16.0],
+        [root.bottomAnchor constraintEqualToAnchor:glassInner.bottomAnchor constant:-15.0],
+        [root.leadingAnchor constraintEqualToAnchor:glassInner.leadingAnchor constant:16.0],
+        [root.trailingAnchor constraintEqualToAnchor:glassInner.trailingAnchor constant:-16.0],
         [header.widthAnchor constraintEqualToAnchor:root.widthAnchor],
         [statusRow.widthAnchor constraintEqualToAnchor:root.widthAnchor],
         [transcriptBox.widthAnchor constraintEqualToAnchor:root.widthAnchor],
-        [scroll.widthAnchor constraintEqualToAnchor:root.widthAnchor],
-        [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:120],
-        [_inputField.widthAnchor constraintEqualToAnchor:root.widthAnchor],
-        [toolbar.widthAnchor constraintEqualToAnchor:root.widthAnchor]
+        [responseCard.widthAnchor constraintEqualToAnchor:root.widthAnchor],
+        [_inputCapsule.widthAnchor constraintEqualToAnchor:root.widthAnchor],
+        [toolbarContainer.widthAnchor constraintEqualToAnchor:root.widthAnchor]
     ]];
 }
 
-- (void)setStatus:(NSString *)text color:(NSColor *)color listening:(BOOL)listening {
-    _statusLabel.stringValue = text;
+- (void)updateDotBreathing:(BOOL)pulse color:(NSColor *)color {
+    [_statusDot.layer removeAnimationForKey:@"sruti.pulse"];
     _statusDot.layer.backgroundColor = color.CGColor;
-    _modeBadge.stringValue = [NSString stringWithFormat:@" %@ ", SrutiModeDisplayName(SrutiConfig.shared.mode)];
-    _micButton.title = listening ? @" 停止 (⌥Space)" : @" 說話 (⌥Space)";
-    _micButton.image = [NSImage imageWithSystemSymbolName:(listening ? @"stop.circle.fill" : @"mic.fill") accessibilityDescription:nil];
-    _micButton.contentTintColor = listening ? NSColor.systemRedColor : _goldAccent;
-    _waveform.active = listening;
-}
-- (void)setContextBadge:(NSString *)badge {
-    if (badge.length > 0) {
-        _contextBadge.stringValue = [NSString stringWithFormat:@" %@ ", badge];
-        _contextBadge.hidden = NO;
-    } else {
-        _contextBadge.hidden = YES;
+    _statusDot.layer.shadowColor = color.CGColor;
+    _statusDot.layer.shadowRadius = pulse ? 4.5 : 0.0;
+    _statusDot.layer.shadowOpacity = pulse ? 0.75f : 0.0f;
+    _statusDot.layer.shadowOffset = CGSizeZero;
+    if (pulse) {
+        CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        anim.fromValue = @1.0;
+        anim.toValue = @0.35;
+        anim.duration = 0.75;
+        anim.autoreverses = YES;
+        anim.repeatCount = HUGE_VALF;
+        anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [_statusDot.layer addAnimation:anim forKey:@"sruti.pulse"];
     }
 }
+
+- (void)setStatus:(NSString *)text color:(NSColor *)color listening:(BOOL)listening {
+    _statusLabel.stringValue = text ?: @"";
+    BOOL busy = listening || [color isEqual:NSColor.systemOrangeColor];
+    [self updateDotBreathing:busy color:color];
+    _shortcutHints.hidden = (text.length > 22);
+
+    _modeSegment.selectedMode = SrutiConfig.shared.mode;
+    _brandIcon.contentTintColor = listening ? NSColor.systemRedColor : NSColor.controlAccentColor;
+    _brandBadge.layer.backgroundColor = [(listening ? NSColor.systemRedColor : NSColor.controlAccentColor) colorWithAlphaComponent:0.16].CGColor;
+
+    _micButton.title = listening ? @"停止" : @"說話";
+    _micButton.symbolName = listening ? @"stop.fill" : @"mic.fill";
+    _micButton.glassTint = listening
+        ? [NSColor.systemRedColor colorWithAlphaComponent:0.90]
+        : [NSColor.controlAccentColor colorWithAlphaComponent:0.86];
+
+    _transcriptIcon.image = SrutiSymbolImage(listening ? @"mic.fill" : @"quote.opening", 11.0, NSFontWeightMedium);
+    _transcriptIcon.contentTintColor = listening ? NSColor.systemRedColor : NSColor.tertiaryLabelColor;
+    _waveform.active = listening;
+}
+
+- (void)setContextBadge:(NSString *)badge {
+    if (badge.length > 0) {
+        _contextLabel.stringValue = badge;
+        NSString *sym = @"macwindow";
+        if ([badge containsString:@"郵件"]) sym = @"envelope";
+        else if ([badge containsString:@"聊天"]) sym = @"bubble.left";
+        else if ([badge containsString:@"開發"]) sym = @"chevron.left.forwardslash.chevron.right";
+        else if ([badge containsString:@"學術"]) sym = @"book.closed";
+        else if ([badge containsString:@"改寫"]) sym = @"wand.and.stars";
+        else if ([badge containsString:@"採樣"]) sym = @"waveform";
+        _contextIcon.image = SrutiSymbolImage(sym, 10.0, NSFontWeightMedium);
+        _contextPill.hidden = NO;
+    } else {
+        _contextPill.hidden = YES;
+    }
+}
+
 - (void)setAudioLevel:(float)level active:(BOOL)active {
     _waveform.active = active;
     _waveform.level = level;
 }
-- (void)setTranscript:(NSString *)text { _transcriptLabel.stringValue = text ?: @""; }
+
+- (void)setTranscript:(NSString *)text {
+    NSString *clean = text ?: @"";
+    if ([clean hasPrefix:@"🎙 "]) clean = [clean substringFromIndex:3];
+    _transcriptLabel.stringValue = clean;
+}
+
 - (void)setResponse:(NSString *)text {
-    _responseTextView.string = text ?: @"";
+    NSString *val = text ?: @"";
+    _emptyResponsePlaceholder.hidden = (val.length > 0);
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:val attributes:_responseAttributes];
+    [_responseTextView.textStorage setAttributedString:attr];
     [_responseTextView scrollToEndOfDocument:nil];
 }
+
 - (void)appendResponse:(NSString *)chunk {
     if (chunk.length == 0) return;
-    _responseTextView.string = [_responseTextView.string stringByAppendingString:chunk];
+    _emptyResponsePlaceholder.hidden = YES;
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:chunk attributes:_responseAttributes];
+    [_responseTextView.textStorage appendAttributedString:attr];
     [_responseTextView scrollToEndOfDocument:nil];
 }
-- (void)setSpeaking:(BOOL)speaking { _stopSpeakButton.hidden = !speaking; }
+
+- (void)setSpeaking:(BOOL)speaking {
+    _stopSpeakButton.hidden = !speaking;
+    _waveform.speakingMode = speaking;
+}
+
 - (NSString *)currentResponseText { return _responseTextView.string ?: @""; }
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+    (void)obj;
+    BOOL hasText = [_inputField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+    _sendButton.contentTintColor = hasText ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor;
+}
+
+- (void)controlTextDidBeginEditing:(NSNotification *)obj {
+    (void)obj;
+    _inputCapsule.strokeColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.55];
+    _inputCapsule.borderWidth = 1.25;
+}
+
+- (void)controlTextDidEndEditing:(NSNotification *)obj {
+    (void)obj;
+    _inputCapsule.strokeColor = SrutiDynamicColor(^NSColor *(BOOL isDark) {
+        return isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12]
+                      : [NSColor colorWithCalibratedWhite:0.0 alpha:0.08];
+    });
+    _inputCapsule.borderWidth = 0.75;
+}
+
+- (void)handleSendInput {
+    NSString *txt = [_inputField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (txt.length > 0) {
+        _inputField.stringValue = @"";
+        _sendButton.contentTintColor = NSColor.tertiaryLabelColor;
+        if (self.onSubmitText) self.onSubmitText(txt);
+    }
+}
 
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
     (void)control; (void)textView;
     if (commandSelector == @selector(insertNewline:)) {
-        NSString *txt = [_inputField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (txt.length > 0) {
-            _inputField.stringValue = @"";
-            if (self.onSubmitText) self.onSubmitText(txt);
-        }
+        [self handleSendInput];
         return YES;
     }
     if (commandSelector == @selector(cancelOperation:)) {
@@ -1965,8 +3000,18 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
 - (void)handleMic { if (self.onMicToggle) self.onMicToggle(); }
 - (void)handleStopSpeak { if (self.onStopSpeaking) self.onStopSpeaking(); }
-- (void)handleCopy { if (self.onCopy) self.onCopy(); }
-- (void)handleSaveObsidian { if (self.onSaveObsidian) self.onSaveObsidian(); }
+- (void)handleCopy {
+    if (self.currentResponseText.length > 0) {
+        [_copyButton flashConfirmationWithSymbol:@"checkmark" title:@"已複製"];
+    }
+    if (self.onCopy) self.onCopy();
+}
+- (void)handleSaveObsidian {
+    if (self.currentResponseText.length > 0) {
+        [_obsidianButton flashConfirmationWithSymbol:@"checkmark" title:@"已儲存"];
+    }
+    if (self.onSaveObsidian) self.onSaveObsidian();
+}
 - (void)handleClear { if (self.onClear) self.onClear(); }
 - (void)handleClose { if (self.onClose) self.onClose(); }
 @end
@@ -1998,7 +3043,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
            @"你的回覆也會由 Śruti 用語音朗讀出來（可能是使用者自己的 Apple 個人聲音）。"
            @"因此你「能聽見」也「能說話」，絕不要說自己只能處理文字、聽不到聲音或無法語音互動。\n"
            @"原則：\n"
-           @"1. 預設使用簡潔、自然、曉暢的現代繁體中文回覆（保留學術專有名詞，避免假古董文言腔）。\n"
+           @"1. 預設使用簡潔、自然、曉暢的現代繁體中文回覆（保留學術專有名詞，避免假古董文言腔）；若使用者要求使用英文、德文或中英德混合表達，請自然配合輸出對應語言。\n"
            @"2. 回覆會被朗讀：先講結論，口語自然，通常 1～4 句即可；不要使用 Markdown 粗體、標題或表格符號，除非使用者要求程式碼或清單。\n"
            @"3. 絕不捏造文獻、頁碼或事實。";
 }
@@ -2021,6 +3066,9 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     [self wireCallbacks];
     [_hotKeys registerHotKeys];
     [self refreshHealth];
+    if ([NSProcessInfo.processInfo.environment[@"SRUTI_SHOW_HUD"] isEqualToString:@"1"]) {
+        [_hud presentAnimated];
+    }
 
     // Rebuild the voice menu when personal/system voices become available
     __weak typeof(self) wsv = self;
@@ -2042,11 +3090,35 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 - (void)updateStatusIconListening:(BOOL)listening {
     NSStatusBarButton *btn = _statusItem.button;
     if (!btn) return;
-    NSImage *img = [NSImage imageWithSystemSymbolName:(listening ? @"waveform.circle.fill" : @"waveform.circle") accessibilityDescription:@"Śruti"];
+    NSString *sym = listening ? @"waveform.circle.fill" : @"waveform";
+    NSImage *img = SrutiSymbolImage(sym, 14.5, listening ? NSFontWeightSemibold : NSFontWeightMedium);
     img.template = !listening;
     btn.image = img;
-    btn.title = listening ? @" 聆聽中" : @" Śruti";
+    btn.title = listening ? @" 聆聽中" : @"";
+    btn.toolTip = @"Śruti · 本機離線語音副駕 (⌥Space)";
     btn.contentTintColor = listening ? NSColor.systemRedColor : nil;
+}
+
+- (NSMenuItem *)makeSectionHeader:(NSString *)title {
+    if (@available(macOS 14.0, *)) {
+        return [NSMenuItem sectionHeaderWithTitle:title];
+    }
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    hdr.enabled = NO;
+    return hdr;
+}
+
+- (void)applySymbol:(NSString *)symbol tint:(nullable NSColor *)tint toMenuItem:(NSMenuItem *)item {
+    NSImage *img = SrutiSymbolImage(symbol, 13.0, NSFontWeightRegular);
+    if (!img) return;
+    if (tint) {
+        NSImageSymbolConfiguration *colorCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:tint];
+        img = [img imageWithSymbolConfiguration:colorCfg] ?: img;
+        img.template = NO;
+    } else {
+        img.template = YES;
+    }
+    item.image = img;
 }
 
 - (NSString *)currentVoiceLabel {
@@ -2061,15 +3133,16 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSMenu *menu = [[NSMenu alloc] init];
     SrutiConfig *cfg = SrutiConfig.shared;
 
-    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"Śruti (श्रुति) v1.1 · 本機離線語音副駕" action:nil keyEquivalent:@""];
-    hdr.enabled = NO;
-    [menu addItem:hdr];
+    [menu addItem:[self makeSectionHeader:@"Śruti · 本機離線語音副駕"]];
 
     NSString *hTitle = _ollamaHealthy
-        ? [NSString stringWithFormat:@"● 本機模型已連線：%@", cfg.modelName]
-        : @"○ 未偵測到 Ollama（點此重新檢測）";
+        ? [NSString stringWithFormat:@"本機模型已就緒：%@", cfg.modelName]
+        : @"未偵測到 Ollama（點此重新檢測）";
     NSMenuItem *health = [[NSMenuItem alloc] initWithTitle:hTitle action:@selector(menuRefreshHealth) keyEquivalent:@""];
     health.target = self;
+    [self applySymbol:(_ollamaHealthy ? @"checkmark.circle.fill" : @"exclamationmark.triangle.fill")
+                 tint:(_ollamaHealthy ? NSColor.systemGreenColor : NSColor.systemOrangeColor)
+           toMenuItem:health];
     [menu addItem:health];
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -2077,21 +3150,27 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSMenuItem *listen = [[NSMenuItem alloc] initWithTitle:(_speech.isListening ? @"停止聆聽（⌥ Space）" : @"開始語音對話／指令（⌥ Space）")
                                                     action:@selector(menuToggleListen) keyEquivalent:@""];
     listen.target = self;
+    [self applySymbol:(_speech.isListening ? @"stop.circle.fill" : @"mic.fill")
+                 tint:(_speech.isListening ? NSColor.systemRedColor : nil)
+           toMenuItem:listen];
     [menu addItem:listen];
 
     NSMenuItem *dictate = [[NSMenuItem alloc] initWithTitle:@"Typeless 情境聽寫潤飾（⌥⇧ Space）"
                                                      action:@selector(menuTriggerDictate) keyEquivalent:@""];
     dictate.target = self;
+    [self applySymbol:@"waveform.and.mic" tint:nil toMenuItem:dictate];
     [menu addItem:dictate];
 
     NSMenuItem *speakEdit = [[NSMenuItem alloc] initWithTitle:@"選中文字語音改寫（⌥ E）"
                                                        action:@selector(menuTriggerSpeakEdit) keyEquivalent:@""];
     speakEdit.target = self;
+    [self applySymbol:@"wand.and.stars" tint:nil toMenuItem:speakEdit];
     [menu addItem:speakEdit];
 
     NSMenuItem *hudItem = [[NSMenuItem alloc] initWithTitle:(_hud.isVisible ? @"隱藏浮動視窗（⌥⌘ Space）" : @"顯示浮動視窗（⌥⌘ Space）")
                                                      action:@selector(menuToggleHUD) keyEquivalent:@""];
     hudItem.target = self;
+    [self applySymbol:@"macwindow" tint:nil toMenuItem:hudItem];
     [menu addItem:hudItem];
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -2103,9 +3182,11 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         it.target = self;
         it.tag = m;
         it.state = (cfg.mode == m) ? NSControlStateValueOn : NSControlStateValueOff;
+        [self applySymbol:(m == SrutiModeDictate ? @"text.quote" : @"bubble.left.and.bubble.right") tint:nil toMenuItem:it];
         [modeMenu addItem:it];
     }
     NSMenuItem *modeParent = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"預設模式：%@", SrutiModeDisplayName(cfg.mode)] action:nil keyEquivalent:@""];
+    [self applySymbol:@"slider.horizontal.3" tint:nil toMenuItem:modeParent];
     modeParent.submenu = modeMenu;
     [menu addItem:modeParent];
 
@@ -2125,6 +3206,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [langMenu addItem:it];
     }
     NSMenuItem *langParent = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"辨識語言：%@", cfg.localeIdentifier] action:nil keyEquivalent:@""];
+    [self applySymbol:@"globe" tint:nil toMenuItem:langParent];
     langParent.submenu = langMenu;
     [menu addItem:langParent];
 
@@ -2148,6 +3230,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         ? @"停頓自動送出：手動"
         : [NSString stringWithFormat:@"停頓自動送出：%.1f 秒", cfg.silenceTimeout];
     NSMenuItem *silParent = [[NSMenuItem alloc] initWithTitle:silTitle action:nil keyEquivalent:@""];
+    [self applySymbol:@"timer" tint:nil toMenuItem:silParent];
     silParent.submenu = silMenu;
     [menu addItem:silParent];
 
@@ -2156,15 +3239,14 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     // Voice Timbre submenu (Minimal 3-voice auto-switching: Xiaoxiao ZH + Sonia UK + Seraphina DE)
     NSMenu *voiceMenu = [[NSMenu alloc] init];
 
-    NSMenuItem *triHdr = [[NSMenuItem alloc] initWithTitle:@"三語自動切換（點擊試聽）" action:nil keyEquivalent:@""];
-    triHdr.enabled = NO;
-    [voiceMenu addItem:triHdr];
+    [voiceMenu addItem:[self makeSectionHeader:@"三語自動切換（點擊試聽）"]];
 
     NSMenuItem *zhItem = [[NSMenuItem alloc] initWithTitle:@"中文：曉曉（清晰明快女聲）"
                                                     action:@selector(menuSelectEdgeVoice:) keyEquivalent:@""];
     zhItem.target = self;
     zhItem.representedObject = @"zh-CN-XiaoxiaoNeural";
     zhItem.state = NSControlStateValueOn;
+    [self applySymbol:@"waveform" tint:nil toMenuItem:zhItem];
     [voiceMenu addItem:zhItem];
 
     NSMenuItem *enItem = [[NSMenuItem alloc] initWithTitle:@"英式英文：Sonia（標準英音女聲）"
@@ -2172,6 +3254,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     enItem.target = self;
     enItem.representedObject = @"en-GB-SoniaNeural";
     enItem.state = NSControlStateValueOn;
+    [self applySymbol:@"waveform" tint:nil toMenuItem:enItem];
     [voiceMenu addItem:enItem];
 
     NSMenuItem *deItem = [[NSMenuItem alloc] initWithTitle:@"德語：Seraphina（多語自然女聲）"
@@ -2179,6 +3262,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     deItem.target = self;
     deItem.representedObject = @"de-DE-SeraphinaMultilingualNeural";
     deItem.state = NSControlStateValueOn;
+    [self applySymbol:@"waveform" tint:nil toMenuItem:deItem];
     [voiceMenu addItem:deItem];
 
     [voiceMenu addItem:[NSMenuItem separatorItem]];
@@ -2193,16 +3277,19 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [rateMenu addItem:it];
     }
     NSMenuItem *rateParent = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"語音語速：%.2fx", cfg.speechRateMultiplier] action:nil keyEquivalent:@""];
+    [self applySymbol:@"gauge.with.needle" tint:nil toMenuItem:rateParent];
     rateParent.submenu = rateMenu;
     [voiceMenu addItem:rateParent];
 
     NSMenuItem *voiceParent = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"語音音色：%@", [self currentVoiceLabel]] action:nil keyEquivalent:@""];
+    [self applySymbol:@"speaker.wave.2.fill" tint:nil toMenuItem:voiceParent];
     voiceParent.submenu = voiceMenu;
     [menu addItem:voiceParent];
 
     // Personal Dictionary & History
-    NSMenuItem *dictItem = [[NSMenuItem alloc] initWithTitle:@"編輯個人詞典與語音片段 (dictionary.json)…" action:@selector(menuOpenDictionary) keyEquivalent:@""];
+    NSMenuItem *dictItem = [[NSMenuItem alloc] initWithTitle:@"編輯個人詞典與語音片段…" action:@selector(menuOpenDictionary) keyEquivalent:@""];
     dictItem.target = self;
+    [self applySymbol:@"book.closed" tint:nil toMenuItem:dictItem];
     [menu addItem:dictItem];
 
     NSMenu *histMenu = [[NSMenu alloc] init];
@@ -2220,14 +3307,17 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:@selector(menuCopyHistoryEntry:) keyEquivalent:@""];
             it.target = self;
             it.representedObject = txt;
+            [self applySymbol:@"doc.on.doc" tint:nil toMenuItem:it];
             [histMenu addItem:it];
         }
         [histMenu addItem:[NSMenuItem separatorItem]];
         NSMenuItem *clrH = [[NSMenuItem alloc] initWithTitle:@"清除歷史記錄" action:@selector(menuClearHistory) keyEquivalent:@""];
         clrH.target = self;
+        [self applySymbol:@"trash" tint:nil toMenuItem:clrH];
         [histMenu addItem:clrH];
     }
-    NSMenuItem *histParent = [[NSMenuItem alloc] initWithTitle:@"最近聽寫記錄（點擊複製）" action:nil keyEquivalent:@""];
+    NSMenuItem *histParent = [[NSMenuItem alloc] initWithTitle:@"最近聽寫記錄" action:nil keyEquivalent:@""];
+    [self applySymbol:@"clock.arrow.circlepath" tint:nil toMenuItem:histParent];
     histParent.submenu = histMenu;
     [menu addItem:histParent];
 
@@ -2236,32 +3326,38 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     NSMenuItem *speakItem = [[NSMenuItem alloc] initWithTitle:@"語音唸出對話回覆" action:@selector(menuToggleSpeak) keyEquivalent:@""];
     speakItem.target = self;
     speakItem.state = cfg.speakReplies ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:@"speaker.wave.2" tint:nil toMenuItem:speakItem];
     [menu addItem:speakItem];
 
     NSMenuItem *pasteItem = [[NSMenuItem alloc] initWithTitle:@"聽寫／改寫完成自動貼上（⌘V）" action:@selector(menuToggleAutoPaste) keyEquivalent:@""];
     pasteItem.target = self;
     pasteItem.state = cfg.autoPaste ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:@"doc.on.clipboard" tint:nil toMenuItem:pasteItem];
     [menu addItem:pasteItem];
 
     NSMenuItem *restoreClipItem = [[NSMenuItem alloc] initWithTitle:@"貼上後自動還原原剪貼簿" action:@selector(menuToggleRestoreClipboard) keyEquivalent:@""];
     restoreClipItem.target = self;
     restoreClipItem.state = cfg.restoreClipboard ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:@"arrow.uturn.backward.circle" tint:nil toMenuItem:restoreClipItem];
     [menu addItem:restoreClipItem];
 
     NSMenuItem *thinkItem = [[NSMenuItem alloc] initWithTitle:@"開啟 Gemma 4 深度思考（較慢）" action:@selector(menuToggleThink) keyEquivalent:@""];
     thinkItem.target = self;
     thinkItem.state = cfg.enableThinking ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:@"sparkles" tint:nil toMenuItem:thinkItem];
     [menu addItem:thinkItem];
 
     NSMenuItem *autoItem = [[NSMenuItem alloc] initWithTitle:@"開機自動啟動 Śruti" action:@selector(menuToggleAutostart) keyEquivalent:@""];
     autoItem.target = self;
     autoItem.state = [self isAutostartEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    [self applySymbol:@"power" tint:nil toMenuItem:autoItem];
     [menu addItem:autoItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"結束 Śruti" action:@selector(menuQuit) keyEquivalent:@"q"];
     quit.target = self;
+    [self applySymbol:@"xmark.circle" tint:nil toMenuItem:quit];
     [menu addItem:quit];
 
     _statusItem.menu = menu;
@@ -2306,7 +3402,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [s updateStatusIconListening:NO];
         [s rebuildMenu];
         [s->_hud setStatus:msg color:NSColor.systemRedColor listening:NO];
-        [s->_hud orderFrontRegardless];
+        [s->_hud presentAnimated];
     };
 
     _speaker.onStateChange = ^(BOOL speaking) {
@@ -2319,6 +3415,13 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     };
 
     _hud.onMicToggle = ^{ [ws toggleListeningWithOverride:nil]; };
+    _hud.onModeSelect = ^(SrutiMode mode) {
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        SrutiConfig.shared.mode = mode;
+        [s->_hud setStatus:[NSString stringWithFormat:@"已切換：%@", SrutiModeDisplayName(mode)] color:NSColor.systemGreenColor listening:NO];
+        [s rebuildMenu];
+    };
     _hud.onSubmitText = ^(NSString *txt) {
         __strong typeof(ws) s = ws;
         if (!s) return;
@@ -2360,7 +3463,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
         [s->_speech cancel];
         [s->_speaker stop];
         [s updateStatusIconListening:NO];
-        [s->_hud orderOut:nil];
+        [s->_hud dismissAnimated];
         [s rebuildMenu];
     };
 }
@@ -2409,7 +3512,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
             selected = [s readClipboardString];
         }
         if (selected.length == 0) {
-            [s->_hud orderFrontRegardless];
+            [s->_hud presentAnimated];
             [s->_hud setContextBadge:@"選字改寫"];
             [s->_hud setStatus:@"請先選取一段文字（或複製到剪貼簿），再按 ⌥E 說出改寫指令" color:NSColor.systemOrangeColor listening:NO];
             return;
@@ -2430,7 +3533,7 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 
     _activeOneShotMode = overrideMode;
     SrutiMode effective = overrideMode ? (SrutiMode)overrideMode.integerValue : SrutiConfig.shared.mode;
-    [_hud orderFrontRegardless];
+    [_hud presentAnimated];
     if (effective == SrutiModeSpeakEdit) {
         [_hud setContextBadge:[NSString stringWithFormat:@"選字改寫 · %lu字", (unsigned long)_capturedSelection.length]];
     } else if (_capturedAppContext) {
@@ -2469,8 +3572,8 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
 }
 
 - (void)toggleHUD {
-    if (_hud.isVisible) [_hud orderOut:nil];
-    else [_hud orderFrontRegardless];
+    if (_hud.isVisible) [_hud dismissAnimated];
+    else [_hud presentAnimated];
     [self rebuildMenu];
 }
 
@@ -2950,14 +4053,14 @@ static OSStatus SrutiHotKeyCallback(EventHandlerCallRef nextHandler, EventRef th
     SrutiConfig.shared.useLocalVoiceClone = !SrutiConfig.shared.useLocalVoiceClone;
     [self refreshHealth];
     if (SrutiConfig.shared.useLocalVoiceClone && !_voiceServerHealthy) {
-        [_hud orderFrontRegardless];
+        [_hud presentAnimated];
         [_hud setStatus:@"請先啟動本機克隆服務：python3 scripts/voice_server.py" color:NSColor.systemOrangeColor listening:NO];
     }
     [self rebuildMenu];
 }
 - (void)menuRecordVoiceSample {
     [_speaker stop];
-    [_hud orderFrontRegardless];
+    [_hud presentAnimated];
     [_hud setContextBadge:@"音色採樣"];
     [_hud setTranscript:[NSString stringWithFormat:@"請用自然語速朗讀下方句子（共 8 秒）：\n「%@」", kSrutiVoiceCloneSampleText]];
     [_hud setResponse:@"錄音將儲存於 ~/.config/sruti/voice_clone/ref.wav，供本機 Qwen3-TTS / F5-TTS 零樣本克隆你的音色。全程 100% 留在本機。"];

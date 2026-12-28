@@ -19,8 +19,8 @@
     - Select text in any app, press `⌥ E`, and speak an instruction (*"縮短一點"*, *"改正式一點"*, *"翻成德文"*, *"解釋這段"*) to rewrite in-place or query directly.
   - **Personal Dictionary & Instant Voice Snippets (`~/.config/sruti/dictionary.json`)**:
     - Custom vocabulary terms are injected into both Apple Speech `contextualStrings` and Gemma 4 prompts for accurate philological/technical spelling, alongside exact `replacements` and zero-latency `snippets` expansion.
-  - **Trilingual Neural Female Voices (Zero Idle RAM)**:
-    - Automatically switches by reply language via lightweight `edge-tts` (~22 MB venv, **0 MB idle RAM**, zero background daemon, pipelined prefetch playback, automatic offline fallback):
+  - **Trilingual Mixed-Language Neural Female Voices (Zero Idle RAM)**:
+    - Automatically splits mixed-language sentences into contiguous Chinese, English, and German spans and switches voices seamlessly mid-sentence with ordered parallel prefetch (~22 MB venv, **0 MB idle RAM**, zero background daemon, automatic offline fallback):
       - **Chinese**: **Xiaoxiao (`zh-CN-XiaoxiaoNeural`)**
       - **British English**: **Sonia (`en-GB-SoniaNeural`)**
       - **German**: **Seraphina (`de-DE-SeraphinaMultilingualNeural`)**
